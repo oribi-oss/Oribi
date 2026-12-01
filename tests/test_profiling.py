@@ -529,6 +529,33 @@ def test_insufficient_finite_observations_with_infinities_and_nulls_omit_skewnes
     assert all(w.code != "high_skew" for w in all_na_col.warnings)
 
 
+def test_finite_float_rescaling_preserves_skewness_and_warning():
+    base = [10.0] * 8 + [15.0, 100.0]
+    baseline = inspect(pd.DataFrame({"concentration": base})).get_column("concentration")
+    assert baseline.statistics.skewness == pytest.approx(3.144579, rel=1e-5)
+    assert any(w.code == "high_skew" for w in baseline.warnings)
+
+    for scale in (1e-150, 1e150, 1e-250, 1e250):
+        frame = pd.DataFrame({"concentration": [value * scale for value in base]})
+        column = inspect(frame).get_column("concentration")
+        assert column.statistics.skewness == pytest.approx(baseline.statistics.skewness)
+        assert [w.code for w in column.warnings] == [w.code for w in baseline.warnings]
+
+    # Constant, <3 finite, and symmetric controls remain unchanged at extreme scales.
+    for scale in (1e-150, 1e150):
+        const_col = inspect(pd.DataFrame({"x": [10.0 * scale] * 4})).get_column("x")
+        assert const_col.statistics.skewness is None
+        assert all(w.code != "high_skew" for w in const_col.warnings)
+
+        short_col = inspect(pd.DataFrame({"x": [10.0 * scale, 20.0 * scale, float("inf")]})).get_column("x")
+        assert short_col.statistics.skewness is None
+        assert all(w.code != "high_skew" for w in short_col.warnings)
+
+        sym_col = inspect(pd.DataFrame({"x": [n * scale for n in (1.0, 2.0, 3.0, 4.0, 5.0)]})).get_column("x")
+        assert sym_col.statistics.skewness == pytest.approx(0.0)
+        assert all(w.code != "high_skew" for w in sym_col.warnings)
+
+
 @pytest.mark.parametrize("values,mean", [([1, 2, 3, pd.NA], 2.0), ([1.5, 2.5, pd.NA], 2.0), ([1, 3.0, pd.NA], 2.0)])
 def test_numeric_object_values_with_missing_data_are_profiled(values, mean):
     column = inspect(pd.DataFrame({"amount": pd.Series(values, dtype=object)})).columns[0]
