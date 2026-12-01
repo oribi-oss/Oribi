@@ -204,32 +204,21 @@ def _float_sample_deviation(sample: pd.Series) -> float:
 
 
 def _float_sample_skewness(sample: pd.Series) -> float | None:
-    """Preserve sample skewness for finite float64 values across positive rescaling."""
+    """Preserve sample skewness for finite float64 values across shifts and scales."""
     minimum = float(cast(Any, sample.min()))
     maximum = float(cast(Any, sample.max()))
     peak = max(abs(minimum), abs(maximum))
-    if peak == 0.0:
+    if peak == 0.0 or maximum == minimum:
         return None
 
-    spread = maximum - minimum
-    if spread == 0.0:
-        return None
-
-    # Intermediate squared/cubed deviations overflow near 1e102 and underflow
-    # near 1e-102; use the plain reduction only well inside that safe band.
-    if 1e-90 <= spread <= 1e90 and peak <= 1e90:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", category=RuntimeWarning, message="(overflow|invalid value) encountered"
-            )
-            result = sample.skew()
-        if not pd.isna(result) and math.isfinite(float(cast(Any, result))):
-            return float(cast(Any, result))
-
+    # Always rescale by exact powers of two and translate before calling
+    # pandas .skew() so small intermediate moments cannot round to 0.0, extreme
+    # values cannot overflow/underflow, and large offsets retain precision.
     _, exponent = math.frexp(peak)
     scaled = sample.map(lambda value: math.ldexp(float(cast(Any, value)), -exponent))
-    centered = scaled - float(cast(Any, scaled.iloc[0]))
-    spread_peak = max(abs(float(cast(Any, centered.min()))), abs(float(cast(Any, centered.max()))))
+    origin = float(cast(Any, scaled.min()))
+    centered = scaled - origin
+    spread_peak = float(cast(Any, centered.max()))
     if spread_peak == 0.0:
         return None
     _, spread_exponent = math.frexp(spread_peak)

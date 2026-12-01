@@ -535,14 +535,23 @@ def test_finite_float_rescaling_preserves_skewness_and_warning():
     assert baseline.statistics.skewness == pytest.approx(3.144579, rel=1e-5)
     assert any(w.code == "high_skew" for w in baseline.warnings)
 
-    for scale in (1e-150, 1e150, 1e-250, 1e250):
+    # Includes moderately small scales like 1e-10 where unscaled pandas .skew()
+    # rounds small intermediate moments to 0.0 instead of underflowing to NaN.
+    for scale in (1e-10, 1e-150, 1e150, 1e-250, 1e250):
         frame = pd.DataFrame({"concentration": [value * scale for value in base]})
         column = inspect(frame).get_column("concentration")
         assert column.statistics.skewness == pytest.approx(baseline.statistics.skewness)
         assert [w.code for w in column.warnings] == [w.code for w in baseline.warnings]
 
+    # Large common offsets relative to spread preserve skewness and warning too.
+    shifted = inspect(pd.DataFrame({"concentration": [1e9 + value for value in base]})).get_column(
+        "concentration"
+    )
+    assert shifted.statistics.skewness == pytest.approx(baseline.statistics.skewness, rel=1e-5)
+    assert [w.code for w in shifted.warnings] == [w.code for w in baseline.warnings]
+
     # Constant, <3 finite, and symmetric controls remain unchanged at extreme scales.
-    for scale in (1e-150, 1e150):
+    for scale in (1e-10, 1e-150, 1e150):
         const_col = inspect(pd.DataFrame({"x": [10.0 * scale] * 4})).get_column("x")
         assert const_col.statistics.skewness is None
         assert all(w.code != "high_skew" for w in const_col.warnings)
