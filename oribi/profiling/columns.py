@@ -248,6 +248,9 @@ def profile_column(
                 has_fractional_values = bool(((sample.to_numpy() % 1) != 0).any())
             minimum = finite.min() if len(finite) else None
             maximum = finite.max() if len(finite) else None
+            if obs.is_decimal and isinstance(non_null.dtype, pd.ArrowDtype) and numeric.dtype != non_null.dtype:
+                # Older pandas converts Arrow decimals to float in to_numeric.
+                minimum, maximum = non_null.min(), non_null.max()
             dispersion_sample = sample
             if minimum is not None and maximum is not None and pd.api.types.is_integer_dtype(sample.dtype):
                 if max(abs(int(minimum)), abs(int(maximum))) >= 2**53:

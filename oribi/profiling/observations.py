@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from importlib import import_module
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
@@ -77,7 +78,10 @@ class AnalysisSession:
             fallback_counts = (counts, original_values)
             distinct = len(counts)
         date_evidence = None
-        is_decimal = False
+        # Older pandas versions do not classify Arrow decimal dtypes as numeric.
+        is_decimal = isinstance(series.dtype, pd.ArrowDtype) and import_module(
+            "pyarrow.types"
+        ).is_decimal(series.dtype.pyarrow_dtype)
         is_float = False
         if pd.api.types.is_bool_dtype(series.dtype):
             logical = "boolean"
@@ -86,7 +90,7 @@ class AnalysisSession:
         elif getattr(series.dtype, "kind", None) == "m":
             # pandas can also classify sparse timedeltas as numeric.
             logical = "duration"
-        elif pd.api.types.is_numeric_dtype(series.dtype):
+        elif is_decimal or pd.api.types.is_numeric_dtype(series.dtype):
             logical = "numeric"
         elif isinstance(series.dtype, (pd.CategoricalDtype, pd.IntervalDtype)):
             # Native interval bins are grouping labels without a dtype conversion.

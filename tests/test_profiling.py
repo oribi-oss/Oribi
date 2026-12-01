@@ -109,6 +109,27 @@ def test_arrow_decimal_quartiles_preserve_profile_values():
     pd.testing.assert_frame_equal(frame, original)
 
 
+def test_repeated_arrow_decimal_amounts_match_object_measures():
+    pa = pytest.importorskip("pyarrow")
+    dtype = pd.ArrowDtype(pa.decimal128(10, 2))
+    fares = [Decimal(value) for value in ("9.30", "7.90", "14.90", "9.30")]
+    arrow_frame = pd.DataFrame({"fare_amount": pd.Series([*fares, None], dtype=dtype)})
+    object_frame = pd.DataFrame({"fare_amount": pd.Series([*fares, None], dtype=object)})
+
+    arrow_context = inspect(arrow_frame)
+    object_context = inspect(object_frame)
+    arrow_column = arrow_context.get_column("fare_amount")
+    object_column = object_context.get_column("fare_amount")
+
+    assert arrow_column.semantic.role == object_column.semantic.role == "measure"
+    assert [metric.name for metric in arrow_context.metrics] == [
+        metric.name for metric in object_context.metrics
+    ] == ["total_fare_amount"]
+    assert arrow_column.dtype == str(dtype)
+    assert arrow_frame["fare_amount"].dtype == dtype
+    assert arrow_column.statistics.quantiles == object_column.statistics.quantiles
+
+
 def test_numeric_quantiles_without_finite_values_are_empty():
     frame = pd.DataFrame({"amount": [float("-inf"), float("inf"), None]})
     column = inspect(frame).get_column("amount")
