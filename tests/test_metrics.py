@@ -178,7 +178,8 @@ def test_integer_measure_division_avoids_integer_truncation_in_sql():
     )
     context = inspect(frame)
     aov = _metric(context, "average_order_value")
-    assert aov.sql == "1.0 * SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert aov.sql == "SUM(1.0 * revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert _eval_sql(frame, aov.sql) == pytest.approx(36.25)
 
     margin = _metric(context, "profit_margin")
     assert margin.kind == "measure_ratio"
@@ -547,7 +548,7 @@ def test_integer_measure_with_null_entity_id_preserves_fractional_result():
     context = inspect(frame)
     aov = _metric(context, "average_order_value")
     assert aov.sql == (
-        "1.0 * SUM(CASE WHEN order_id IS NOT NULL THEN revenue END) "
+        "SUM(CASE WHEN order_id IS NOT NULL THEN 1.0 * revenue END) "
         "/ NULLIF(COUNT(DISTINCT order_id), 0)"
     )
     assert _eval_sql(frame, aov.sql) == 15.0
@@ -1423,3 +1424,121 @@ def test_disjoint_and_intrinsically_nonadditive_controls_keep_their_semantics():
     assert not any("disjoint observation" in c for c in _metric(disjoint, "total_revenue").caveats)
     context = inspect(pd.DataFrame({"order_id": [1, 1, 2, 2], "revenue": [1, 1, 2, 2]}))
     assert _metric(context, "order_count").caveats == ()
+
+
+def test_large_integer_per_entity_averages_avoid_sqlite_sum_overflow():
+    base = 2**62
+    step = 2**50
+
+    plain_df = pd.DataFrame({"order_id": [1, 2, 3], "revenue": [base, base + 1, base + 2]})
+    plain_ctx = inspect(plain_df)
+    plain_aov = _metric(plain_ctx, "average_order_value")
+    assert plain_aov.sql == "SUM(1.0 * revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert _eval_sql(plain_df, plain_aov.sql) == pytest.approx(float(base + 1), rel=1e-15)
+    assert _metric(plain_ctx, "total_revenue").sql == "SUM(revenue)"
+
+    distinct_df = pd.DataFrame(
+        {"order_id": [1, 2, 3], "revenue": [base, base + step, base + 2 * step]}
+    )
+    distinct_aov = _metric(inspect(distinct_df), "average_order_value")
+    assert _eval_sql(distinct_df, distinct_aov.sql) == pytest.approx(float(base + step), rel=1e-15)
+
+    negative_df = pd.DataFrame(
+        {"order_id": [1, 2, 3], "revenue": [-base, -(base + step), -(base + 2 * step)]}
+    )
+    negative_aov = _metric(inspect(negative_df), "average_order_value")
+    assert _eval_sql(negative_df, negative_aov.sql) == pytest.approx(-float(base + step), rel=1e-15)
+
+    mixed_sign_df = pd.DataFrame(
+        {
+            "order_id": [1, 2, 3, 4],
+            "revenue": [base, base + step, -(base + step), base + 2 * step],
+        }
+    )
+    mixed_aov = _metric(inspect(mixed_sign_df), "average_order_value")
+    assert _eval_sql(mixed_sign_df, mixed_aov.sql) == pytest.approx(
+        (2 * base + 2 * step) / 4.0, rel=1e-15
+    )
+
+    dedup_df = pd.DataFrame(
+        {
+            "customer_id": ["c1", "c1", "c1", "c1", "c2", "c2", "c2", "c2"],
+            "order_id": [1, 1, 2, 2, 3, 3, 4, 4],
+            "revenue": [
+                base, base,
+                base + step, base + step,
+                base + 2 * step, base + 2 * step,
+                base + 3 * step, base + 3 * step,
+            ],
+        }
+    )
+    dedup_ctx = inspect(dedup_df)
+    dedup_aov = _metric(dedup_ctx, "average_order_value")
+    dedup_rpc = _metric(dedup_ctx, "revenue_per_customer")
+    assert "SUM(1.0 * measure_value)" in dedup_aov.sql
+    assert "SUM(1.0 * measure_value)" in dedup_rpc.sql
+    assert _eval_sql(dedup_df, dedup_aov.sql) == pytest.approx(float(base) + 1.5 * step, rel=1e-15)
+    assert _eval_sql(dedup_df, dedup_rpc.sql) == pytest.approx(2.0 * base + 3.0 * step, rel=1e-15)
+
+    missing_entity_df = pd.DataFrame(
+        {
+            "order_id": pd.Series([1, 2, 3, None], dtype="Int64"),
+            "revenue": [base, base + step, base + 2 * step, base + 3 * step],
+        }
+    )
+    missing_aov = _metric(inspect(missing_entity_df), "average_order_value")
+    assert missing_aov.sql == (
+        "SUM(CASE WHEN order_id IS NOT NULL THEN 1.0 * revenue END) "
+        "/ NULLIF(COUNT(DISTINCT order_id), 0)"
+    )
+    assert _eval_sql(missing_entity_df, missing_aov.sql) == pytest.approx(float(base + step), rel=1e-15)
+
+    nullable_measure_df = pd.DataFrame(
+        {
+            "order_id": [1, 2, 3, 4],
+            "revenue": pd.Series([base, base + step, base + 2 * step, None], dtype="Int64"),
+        }
+    )
+    nullable_aov = _metric(inspect(nullable_measure_df), "average_order_value")
+    assert _eval_sql(nullable_measure_df, nullable_aov.sql) == pytest.approx(
+        (3 * base + 3 * step) / 4.0, rel=1e-15
+    )
+
+
+def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_decimal_float():
+    from dataclasses import replace
+
+    fractional_df = pd.DataFrame({"order_id": [1, 2], "revenue": [1, 2]})
+    assert _eval_sql(fractional_df, _metric(inspect(fractional_df), "average_order_value").sql) == 1.5
+
+    all_null_id_df = pd.DataFrame({"order_id": pd.Series([None, None], dtype="Int64"), "revenue": [10, 20]})
+    base_ctx = inspect(pd.DataFrame({"order_id": [1, 2], "revenue": [10, 20]}))
+    null_metrics = infer_metrics(base_ctx.columns, row_count=2)
+    null_aov_sql = next(m for m in null_metrics if m.name == "average_order_value").sql
+    with sqlite3.connect(":memory:") as conn:
+        all_null_id_df.to_sql("dataset", conn, index=False)
+        assert conn.execute(f"SELECT {null_aov_sql} FROM dataset").fetchone() == (None,)
+
+    decimal_df = pd.DataFrame(
+        {
+            "order_id": [1, 2],
+            "revenue": pd.Series([Decimal("1.00"), Decimal("2.00")], dtype=object),
+        }
+    )
+    assert _metric(inspect(decimal_df), "average_order_value").sql == (
+        "1.0 * SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    )
+
+    arrow_decimal_cols = tuple(
+        replace(col, dtype="decimal128(10, 2)[pyarrow]") if col.name == "revenue" else col
+        for col in base_ctx.columns
+    )
+    arrow_decimal_metrics = infer_metrics(arrow_decimal_cols, row_count=2)
+    assert next(m for m in arrow_decimal_metrics if m.name == "average_order_value").sql == (
+        "1.0 * SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    )
+
+    float_df = pd.DataFrame({"order_id": [1, 2], "revenue": [1.0, 2.0]})
+    assert _metric(inspect(float_df), "average_order_value").sql == (
+        "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    )

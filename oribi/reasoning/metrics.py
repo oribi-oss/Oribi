@@ -257,11 +257,37 @@ def _is_float_column(col: ColumnContext) -> bool:
     return any(e.code == "floating_point_type" for e in col.semantic.evidence)
 
 
+def _is_decimal_column(col: ColumnContext) -> bool:
+    dtype_lower = col.dtype.lower()
+    if "decimal" in dtype_lower:
+        return True
+    return any(e.code == "decimal_values" for e in col.semantic.evidence)
+
+
 def _sql_sum_numerator(col: ColumnContext) -> str:
     sql_name = _sql_col(col.name)
     if _is_float_column(col):
         return f"SUM({sql_name})"
     return f"1.0 * SUM({sql_name})"
+
+
+def _sql_per_entity_sum_numerator(
+    col: ColumnContext,
+    expr: str | None = None,
+    *,
+    filter_col: str | None = None,
+) -> str:
+    """Promote integer inputs before SUM in per-entity averages to avoid overflow."""
+    target = expr if expr is not None else _sql_col(col.name)
+    is_float = _is_float_column(col)
+    is_decimal = not is_float and _is_decimal_column(col)
+    value_expr = target if (is_float or is_decimal) else f"1.0 * {target}"
+    inner = (
+        f"CASE WHEN {filter_col} IS NOT NULL THEN {value_expr} END"
+        if filter_col is not None
+        else value_expr
+    )
+    return f"1.0 * SUM({inner})" if is_decimal else f"SUM({inner})"
 
 
 def _is_additive_measure(col: ColumnContext) -> bool:
@@ -793,11 +819,7 @@ def _infer_measure_per_entity(
                 det_sql = _sql_col(det_col.name)
                 m_sql = _sql_col(m_col.name)
                 id_sql = _sql_col(id_col.name)
-                sum_expr = (
-                    "SUM(measure_value)"
-                    if _is_float_column(m_col)
-                    else "1.0 * SUM(measure_value)"
-                )
+                sum_expr = _sql_per_entity_sum_numerator(m_col, "measure_value")
                 if det_col.name == id_col.name:
                     sql = (
                         f"WITH {alias} AS (SELECT {det_sql}, MAX({m_sql}) AS measure_value "
@@ -858,11 +880,7 @@ def _infer_measure_per_entity(
                 m_sql = _sql_col(m_col.name)
                 per_entity_caveats: list[str] = []
                 if id_col.statistics.missing_count > 0:
-                    sum_expr = (
-                        f"SUM(CASE WHEN {id_sql} IS NOT NULL THEN {m_sql} END)"
-                        if _is_float_column(m_col)
-                        else f"1.0 * SUM(CASE WHEN {id_sql} IS NOT NULL THEN {m_sql} END)"
-                    )
+                    sum_expr = _sql_per_entity_sum_numerator(m_col, filter_col=id_sql)
                     sql = f"{sum_expr} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
                     rationale = (
                         f"Computes total {m_col.name} per distinct {id_col.name}, "
@@ -875,7 +893,7 @@ def _infer_measure_per_entity(
                         f"(even when the missing rate is below any general warning threshold)."
                     )
                 else:
-                    sql = f"{_sql_sum_numerator(m_col)} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
+                    sql = f"{_sql_per_entity_sum_numerator(m_col)} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
                     rationale = (
                         f"Computes total {m_col.name} per distinct {id_col.name} "
                         "using NULLIF to avoid division by zero."
