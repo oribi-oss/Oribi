@@ -1106,3 +1106,23 @@ def test_extreme_float_deviation_retains_constant_and_single_observation_behavio
     options = ProfileOptions(include_quantiles=False)
     col = inspect(pd.DataFrame({"reading": values}), options=options).get_column("reading")
     assert col.statistics.standard_deviation == expected
+
+
+@pytest.mark.parametrize(
+    "values",
+    [["east", "east", "west", None], [True, False, True, None]],
+    ids=["strings", "booleans"],
+)
+def test_sparse_object_column_profiles_like_dense_with_missing_values(values):
+    dense = pd.Series(values, dtype=object)
+    sparse = pd.arrays.SparseArray(values, dtype=pd.SparseDtype(object))
+    dense_column = inspect(pd.DataFrame({"region": dense})).columns[0]
+    sparse_column = inspect(pd.DataFrame({"region": sparse})).columns[0]
+
+    assert sparse_column.dtype == str(sparse.dtype)
+    assert sparse_column.logical_type == dense_column.logical_type != "unknown"
+    assert sparse_column.semantic.role == dense_column.semantic.role
+    assert sparse_column.statistics.missing_count == dense_column.statistics.missing_count == 1
+    assert [r.operation for r in sparse_column.recommendations] == [
+        r.operation for r in dense_column.recommendations
+    ]

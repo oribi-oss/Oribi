@@ -92,6 +92,9 @@ class AnalysisSession:
             "pyarrow.types"
         ).is_decimal(series.dtype.pyarrow_dtype)
         is_float = False
+        is_sparse_object = isinstance(series.dtype, pd.SparseDtype) and pd.api.types.is_object_dtype(
+            series.dtype.subtype
+        )
         if pd.api.types.is_bool_dtype(series.dtype):
             logical = "boolean"
         elif pd.api.types.is_datetime64_any_dtype(series.dtype):
@@ -113,8 +116,15 @@ class AnalysisSession:
                 "Column has a pandas Period dtype",
                 {"dtype": str(series.dtype)},
             )
-        elif series.dtype == object or pd.api.types.is_string_dtype(series.dtype):
+        elif (
+            series.dtype == object
+            or pd.api.types.is_string_dtype(series.dtype)
+            or is_sparse_object
+        ):
             values = series.dropna()
+            if is_sparse_object:
+                # Sparse object columns hold the same labels as dense ones.
+                values = values.astype(object)
             kind = "empty" if values.empty else pd.api.types.infer_dtype(values, skipna=False)
             is_decimal = kind == "decimal" or (
                 kind == "mixed-integer" and _has_decimal_and_integer_values(values)
