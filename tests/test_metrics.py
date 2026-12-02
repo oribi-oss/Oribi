@@ -933,7 +933,7 @@ def test_compact_context_keeps_skipped_grain_checks_with_sql(options):
     total = _metric(context, "total_revenue")
     assert total.sql == "SUM(revenue)"
     assert "not checked" not in total.caveats[0]  # Duplicate-row warning precedes it.
-    unchecked = next(c for c in total.caveats if "not checked" in c)
+    unchecked = next(c for c in total.caveats if "not checked" in c or "disjoint observation" in c)
     before = context.to_dict()
     displayed_in_truncated = False
     omitted_in_truncated = False
@@ -963,11 +963,11 @@ def test_compact_context_completed_scan_keeps_plain_sum_without_skip_caveat():
     }))
     total = _metric(context, "total_revenue")
     assert total.sql == "SUM(revenue)"
-    assert total.caveats == ()
+    assert any("confirm that each row represents a disjoint observation" in c for c in total.caveats)
     report = context.to_context()
     line = next(line for line in report.splitlines() if line.startswith("- total_revenue "))
     assert total.sql in line
-    assert "Caveat:" not in line
+    assert "Caveat:" in line
 
 
 def test_compact_context_preserves_newline_in_quoted_metric_identifier_under_budget():
@@ -1113,7 +1113,8 @@ def test_completed_negative_and_unique_identifier_controls_emit_no_skipped_cavea
         assert neg_total.caveats == ()
         assert neg_aov.caveats == ()
 
-        direct_metrics = infer_metrics(completed_neg.columns, row_count=len(additive_df))
+        assert _metric(completed_neg, "total_revenue").caveats == ()
+        direct_metrics = infer_metrics(completed_neg.columns, row_count=len(additive_df), grain=completed_neg.grain)
         assert next(m for m in direct_metrics if m.name == "total_revenue").caveats == ()
 
     unique_ids_df = pd.DataFrame(
@@ -1160,7 +1161,7 @@ def test_partial_column_limit_and_unsupported_identifiers_disclose_only_affected
         }
     )
     partial_ctx = inspect(partial_measure_df, options=ProfileOptions(max_relationship_columns=1))
-    assert _metric(partial_ctx, "total_profit").caveats == ()
+    assert any("confirm that each row represents a disjoint observation" in c for c in _metric(partial_ctx, "total_profit").caveats)
     assert any(
         "max_relationship_columns limited the metric-grain scan" in c
         for c in _metric(partial_ctx, "total_revenue").caveats
@@ -1326,3 +1327,40 @@ def test_id_like_durations_do_not_deduplicate_or_withhold_revenue_or_suppress_in
     assert _eval_sql(sql_frame, _metric(control_ctx, "average_order_value").sql) == pytest.approx(
         46.0 / 3.0
     )
+
+
+def test_unknown_grain_additive_totals_are_conditional_even_with_repeated_ids():
+    unknown = inspect(pd.DataFrame({"region": ["a", "b", "a", "b"], "revenue": [1, 2, 3, 4]}))
+    assert _metric(unknown, "total_revenue").kind == "measure_total"
+    assert "disjoint observation" in _metric(unknown, "total_revenue").caveats[0]
+    exported = unknown.to_dict()
+    metric_json = next(m for m in exported["metrics"] if m["name"] == "total_revenue")
+    assert any("disjoint observation" in c for c in metric_json["caveats"])
+    assert "disjoint observation" in unknown.to_markdown()
+    assert "disjoint observation" in unknown.to_context()
+    repeated = inspect(pd.DataFrame({"order_id": [1, 1, 2, 2], "revenue": [1, 2, 3, 4]}))
+    assert repeated.grain.status == "undetermined"
+    assert any("confirm that each row represents a disjoint observation" in c for c in _metric(repeated, "total_revenue").caveats)
+
+    skipped = inspect(pd.DataFrame({"line_id": [1, 2, 3, 4], "order_id": [1, 1, 2, 2], "revenue": [1, 2, 3, 4]}), options=ProfileOptions(max_relationship_columns=0))
+    assert any("total_revenue" in m.name and "not checked for repeated higher-grain values" in c for m in skipped.metrics for c in m.caveats)
+
+
+def test_unknown_grain_and_skipped_scan_both_remain_visible():
+    frame = pd.DataFrame({"order_id": [1, 1, 2, 2], "revenue": [1, 2, 3, 4]})
+    context = inspect(frame, options=ProfileOptions(max_exact_rows=3))
+    assert context.grain.status == "undetermined"
+    caveats = _metric(context, "total_revenue").caveats
+    assert any("max_exact_rows" in caveat for caveat in caveats)
+    assert any("disjoint observation" in caveat for caveat in caveats)
+    for budget in range(100, 3000, 25):
+        report = context.to_context(max_chars=budget)
+        if "- total_revenue " in report:
+            assert all(caveat in report for caveat in caveats)
+
+
+def test_disjoint_and_intrinsically_nonadditive_controls_keep_their_semantics():
+    disjoint = inspect(pd.DataFrame({"order_id": [1, 2, 3, 4], "product_id": [5, 6, 7, 8], "revenue": [1, 2, 3, 4]}))
+    assert not any("disjoint observation" in c for c in _metric(disjoint, "total_revenue").caveats)
+    context = inspect(pd.DataFrame({"order_id": [1, 1, 2, 2], "revenue": [1, 1, 2, 2]}))
+    assert _metric(context, "order_count").caveats == ()

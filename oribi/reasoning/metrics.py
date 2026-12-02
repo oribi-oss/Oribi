@@ -579,6 +579,7 @@ def _infer_measure_totals(
     grain_cols: set[str],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
+    grain_is_unknown: bool,
     row_count: int,
     has_duplicate_rows: bool,
 ) -> list[_Candidate]:
@@ -644,11 +645,14 @@ def _infer_measure_totals(
             sql = f"SUM({_sql_col(m_col.name)})"
             rationale = f"Sums additive measure {m_col.name} across observed rows."
             skip_reason = unverified_measures.get(m_col.name)
-            caveats = (
-                _merge_caveats(base_caveats, _unchecked_grain_caveat(m_col, skip_reason))
-                if skip_reason is not None
-                else base_caveats
-            )
+            caveats = base_caveats
+            if skip_reason is not None:
+                caveats = _merge_caveats(caveats, _unchecked_grain_caveat(m_col, skip_reason))
+            if grain_is_unknown:
+                caveats = _merge_caveats(
+                    caveats,
+                    f"{m_col.name} total is conditional: confirm that each row represents a disjoint observation before summing, because observation grain is unknown.",
+                )
             columns = (m_col.name,)
         priority_tier = 1 if named_measure else 2
         results.append(
@@ -1345,6 +1349,7 @@ def infer_metrics(
         if col.statistics.distinct_count < _observed_count(col, row_count)
     }
     measure_names = {col.name for col in additive_measures}
+    unknown_grain = grain is None or grain.status == "undetermined"
     effective_constant_measures = set(entity_constant_measures)
     effective_determinants = set(entity_determinants)
     for rel in relationships:
@@ -1396,6 +1401,7 @@ def infer_metrics(
             grain_cols=grain_cols,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
+            grain_is_unknown=unknown_grain,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),
