@@ -426,6 +426,43 @@ def test_coordinate_guidance_agrees_across_exports():
         assert "Inappropriate aggregations: SUM" in rendered
 
 
+def test_degree_labelled_coordinate_pair_preserves_additive_measures():
+    context = inspect(pd.DataFrame({
+        "station_latitude_degrees": [-35.25, 0.0, None, 48.5, -12.75, 15.5],
+        "stationLonDeg": [-122.25, -118.5, -125.75, -119.5, -120.25, -121.25],
+        "quantity": [3, 11, 4, 20, 8, 19],
+        "net_amount": [10.25, 20.25, -3.5, 40.25, 50.5, 60.5],
+    }))
+    for name in ("station_latitude_degrees", "stationLonDeg"):
+        column = context.get_column(name)
+        assert column.semantic.role == "measure"
+        assert next(rec.disposition for rec in column.recommendations if rec.operation == "SUM") == "not_applicable"
+        assert all(warning.code != "negative_measure_values" for warning in column.warnings)
+        assert all(name not in metric.columns for metric in context.metrics)
+
+    latitude = context.get_column("station_latitude_degrees")
+    assert latitude.statistics.minimum == -35.25
+    assert latitude.statistics.zero_count == latitude.statistics.missing_count == 1
+    assert any(metric.kind == "measure_total" and metric.columns == ("quantity",) for metric in context.metrics)
+    amount = context.get_column("net_amount")
+    assert any(warning.code == "negative_measure_values" for warning in amount.warnings)
+    assert any(metric.kind == "measure_total" and metric.columns == ("net_amount",) for metric in context.metrics)
+
+
+def test_only_degree_suffixes_after_coordinate_names_qualify():
+    context = inspect(pd.DataFrame({
+        "longitude_degree": [-122.25, -118.5, -125.75, -119.5],
+        "rotation_degrees": [-45.25, 10.5, 9.75, 23.5],
+        "longitude_cost_degrees": [-20.25, 40.5, 9.75, 13.5],
+    }))
+    axis = context.get_column("longitude_degree")
+    assert next(rec.disposition for rec in axis.recommendations if rec.operation == "SUM") == "not_applicable"
+    for name in ("rotation_degrees", "longitude_cost_degrees"):
+        column = context.get_column(name)
+        assert next(rec.disposition for rec in column.recommendations if rec.operation == "SUM") == "recommended"
+        assert any(warning.code == "negative_measure_values" for warning in column.warnings)
+
+
 @pytest.mark.parametrize(
     "name",
     [

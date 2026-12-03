@@ -13,6 +13,7 @@ _NON_ADDITIVE_TOKEN_PAIRS = {("unit", "price"), ("unit", "cost")}
 # hemispheres), and sums or component-wise means of positions carry no
 # spatial meaning.
 _COORDINATE_AXIS_TOKENS = {"latitude", "longitude", "lat", "lon", "lng"}
+_COORDINATE_UNIT_TOKENS = {"deg", "degree", "degrees"}
 # "temp" is left out because it often means temporary.
 _TEMPERATURE_TOKENS = {"temperature", "temperatures"}
 _TEMPERATURE_UNIT_TOKENS = {
@@ -56,7 +57,8 @@ def reason_column(
         words = column_name_words(name)
         pairs = tuple(zip(words, words[1:], strict=False))
         power_factor_hint = ("power", "factor") in pairs
-        coordinate_axis_hint = bool(words) and words[-1] in _COORDINATE_AXIS_TOKENS
+        axis_words = words[:-1] if words and words[-1] in _COORDINATE_UNIT_TOKENS else words
+        coordinate_axis_hint = bool(axis_words) and axis_words[-1] in _COORDINATE_AXIS_TOKENS
         temperature_hint = _is_temperature_reading(words)
         if summary_guidance:
             recommendations.extend(summary_guidance)
