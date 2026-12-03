@@ -731,7 +731,7 @@ def test_repeated_integer_order_totals_and_coarser_customer_grain_measures():
     context = inspect(frame)
 
     aov = _metric(context, "average_order_value")
-    assert "1.0 *" in aov.sql
+    assert "SUM(1.0 * measure_value)" in aov.sql
     assert _eval_sql(frame, aov.sql) == pytest.approx(55.0)
 
     total_ltv = _metric(context, "total_customer_ltv")
@@ -1505,11 +1505,118 @@ def test_large_integer_per_entity_averages_avoid_sqlite_sum_overflow():
     )
 
 
+def test_large_integer_near_cancellation_precision_tradeoff():
+    base = 2**62
+
+    # Maintainer feedback case: [2**62 + 1, -(2**62)] across two entities.
+    # Pre-sum 1.0 * promotion avoids integer overflow across SQL dialects but
+    # rounds magnitudes >= 2**53 to float64 before summing (returning 0.0 instead
+    # of 0.5) and discloses that precision trade-off via a metric caveat.
+    plain_cancel = pd.DataFrame({"order_id": [1, 2], "revenue": [base + 1, -base]})
+    plain_ctx = inspect(plain_cancel)
+    plain_aov = _metric(plain_ctx, "average_order_value")
+    assert _eval_sql(plain_cancel, plain_aov.sql) == 0.0
+    assert any("2^53" in caveat and "nearly cancel" in caveat for caveat in plain_aov.caveats)
+    assert any("2^53" in caveat for caveat in plain_ctx.to_markdown().splitlines())
+    assert "2^53" in plain_ctx.to_context(max_chars=10_000)
+
+    # Same trade-off disclosure at 2**53 + 1 and signed 64-bit extremes.
+    border_53 = pd.DataFrame({"order_id": [1, 2], "revenue": [2**53 + 1, -(2**53)]})
+    border_aov = _metric(inspect(border_53), "average_order_value")
+    assert _eval_sql(border_53, border_aov.sql) == 0.0
+    assert any("2^53" in caveat for caveat in border_aov.caveats)
+
+    int64_extremes = pd.DataFrame({"order_id": [1, 2], "revenue": [-(2**63), 2**63 - 1]})
+    extremes_aov = _metric(inspect(int64_extremes), "average_order_value")
+    assert _eval_sql(int64_extremes, extremes_aov.sql) == 0.0
+    assert any("2^53" in caveat for caveat in extremes_aov.caveats)
+
+    # Deduplicated path: rounds base + 1 to float(base), leaving (2 + 3 + 4) / 5 = 1.8.
+    dedup_cancel = pd.DataFrame(
+        {
+            "line_id": list(range(1, 11)),
+            "order_id": [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+            "revenue": [base + 1, base + 1, -base, -base, 2, 2, 3, 3, 4, 4],
+        }
+    )
+    dedup_ctx = inspect(dedup_cancel)
+    dedup_aov = _metric(dedup_ctx, "average_order_value")
+    assert "SUM(1.0 * measure_value)" in dedup_aov.sql
+    assert _eval_sql(dedup_cancel, dedup_aov.sql) == pytest.approx(1.8)
+    assert any("2^53" in caveat for caveat in dedup_aov.caveats)
+
+    # Tight compact-context budget sweep: whenever the metric renders, its
+    # pre-sum float64 promotion caveat stays attached; tighter budgets omit
+    # the entire metric rather than dropping the caveat.
+    assert "average_order_value" not in dedup_ctx.to_context(max_chars=200)
+    rendered_with_caveat = 0
+    for budget in range(300, 2700, 100):
+        compact = dedup_ctx.to_context(max_chars=budget)
+        if "average_order_value" in compact:
+            assert "pre-sum float64 promotion" in compact
+            rendered_with_caveat += 1
+    assert rendered_with_caveat > 0
+
+    # Below-2**53 accumulation case: every input is exact in float64, yet
+    # partial sums can cross 2**53 and lose residual precision on SQLite < 3.43.
+    half_53 = 2**52
+    below_53_cancel = pd.DataFrame(
+        {
+            "order_id": [1, 2, 3, 4, 5],
+            "revenue": [half_53, half_53 + 4, 1, -(half_53 + 3), -(half_53 + 1)],
+        }
+    )
+    below_53_aov = _metric(inspect(below_53_cancel), "average_order_value")
+    assert any(
+        "partial sums" in caveat
+        and "2^53" in caveat
+        and "pre-sum float64 promotion" in caveat
+        for caveat in below_53_aov.caveats
+    )
+    below_53_val = _eval_sql(below_53_cancel, below_53_aov.sql)
+    assert below_53_val == 0.0 or below_53_val == pytest.approx(0.2)
+
+    # Below-2**53 controls whose partial sums also stay below 2**53 emit no caveat.
+    for pair in ([half_53, -half_53], [2**53 - 1, -(2**53 - 1)]):
+        safe_df = pd.DataFrame({"order_id": [1, 2], "revenue": pair})
+        safe_aov = _metric(inspect(safe_df), "average_order_value")
+        assert _eval_sql(safe_df, safe_aov.sql) == 0.0
+        assert not any(
+            "2^53" in caveat or "pre-sum float64 promotion" in caveat
+            for caveat in safe_aov.caveats
+        )
+
+    # Missing-entity-filtered and overflow-plus-cancellation paths do not overflow.
+    missing_cancel = pd.DataFrame(
+        {
+            "order_id": pd.Series([1, 2, None], dtype="Int64"),
+            "revenue": [base + 1, -base, base],
+        }
+    )
+    missing_aov = _metric(inspect(missing_cancel), "average_order_value")
+    assert _eval_sql(missing_cancel, missing_aov.sql) == 0.0
+    assert any("2^53" in caveat for caveat in missing_aov.caveats)
+
+    overflow_cancel = pd.DataFrame(
+        {"order_id": [1, 2, 3, 4], "revenue": [base + 1, base + 2, -base, -(base + 1)]}
+    )
+    overflow_aov = _metric(inspect(overflow_cancel), "average_order_value")
+    assert _eval_sql(overflow_cancel, overflow_aov.sql) == 0.0
+    assert any("2^53" in caveat for caveat in overflow_aov.caveats)
+
+
 def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_decimal_float():
     from dataclasses import replace
 
     fractional_df = pd.DataFrame({"order_id": [1, 2], "revenue": [1, 2]})
-    assert _eval_sql(fractional_df, _metric(inspect(fractional_df), "average_order_value").sql) == 1.5
+    fractional_aov = _metric(inspect(fractional_df), "average_order_value")
+    assert _eval_sql(fractional_df, fractional_aov.sql) == 1.5
+    assert not any("2^53" in caveat for caveat in fractional_aov.caveats)
+
+    exact_small_df = pd.DataFrame(
+        {"order_id": [1, 1, 1, 1, 2, 2, 2], "revenue": [1, 2, 3, 4, 5, 6, 8]}
+    )
+    assert _eval_sql(exact_small_df, _metric(inspect(exact_small_df), "average_order_value").sql) == 14.5
 
     all_null_id_df = pd.DataFrame({"order_id": pd.Series([None, None], dtype="Int64"), "revenue": [10, 20]})
     base_ctx = inspect(pd.DataFrame({"order_id": [1, 2], "revenue": [10, 20]}))
@@ -1519,15 +1626,22 @@ def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_
         all_null_id_df.to_sql("dataset", conn, index=False)
         assert conn.execute(f"SELECT {null_aov_sql} FROM dataset").fetchone() == (None,)
 
+    all_null_rev_df = pd.DataFrame(
+        {"order_id": [1, 2], "revenue": pd.Series([None, None], dtype="Int64")}
+    )
+    with sqlite3.connect(":memory:") as conn:
+        all_null_rev_df.to_sql("dataset", conn, index=False)
+        assert conn.execute(f"SELECT {null_aov_sql} FROM dataset").fetchone() == (None,)
+
     decimal_df = pd.DataFrame(
         {
             "order_id": [1, 2],
             "revenue": pd.Series([Decimal("1.00"), Decimal("2.00")], dtype=object),
         }
     )
-    assert _metric(inspect(decimal_df), "average_order_value").sql == (
-        "1.0 * SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
-    )
+    decimal_aov = _metric(inspect(decimal_df), "average_order_value")
+    assert decimal_aov.sql == "1.0 * SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert not any("2^53" in caveat for caveat in decimal_aov.caveats)
 
     arrow_decimal_cols = tuple(
         replace(col, dtype="decimal128(10, 2)[pyarrow]") if col.name == "revenue" else col
@@ -1539,6 +1653,6 @@ def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_
     )
 
     float_df = pd.DataFrame({"order_id": [1, 2], "revenue": [1.0, 2.0]})
-    assert _metric(inspect(float_df), "average_order_value").sql == (
-        "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
-    )
+    float_aov = _metric(inspect(float_df), "average_order_value")
+    assert float_aov.sql == "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert not any("2^53" in caveat for caveat in float_aov.caveats)

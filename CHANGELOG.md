@@ -10,7 +10,7 @@ All notable changes to Oribi are recorded here.
 
 ### Fixed
 
-- Promote integer inputs before `SUM()` in inferred per-entity averages so SQLite does not raise an integer overflow error when the intermediate sum exceeds signed 64-bit bounds. (#241)
+- Promote integer inputs before `SUM()` (`SUM(1.0 * ...)`) in inferred per-entity averages to avoid SQLite 64-bit integer overflow, and document plus disclose via caveat the `2**53` float64 precision trade-off when values or partial sums reach `2**53` on float64 engines such as SQLite. (#241)
 
 - Withhold additive totals for inferred or declared group statistics. Qualify descriptive group averages and recommend pooled means or extrema when supported by the source metadata and observed inputs. (#295)
 
