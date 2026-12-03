@@ -93,6 +93,35 @@ weighted = next(r for r in income.recommendations if r.operation == "WEIGHTED ME
 
 Supported `statistic` values are `mean`, `median`, `percentile`, `min`, and `max`. Comparable group minima and maxima with complete finite values support the matching bound across the represented groups, even when populations overlap. For unfamiliar numeric column names, the same metadata can identify the statistic. The source supplies the population definitions and units.
 
+### Declare relationships between counts
+
+When source documentation establishes how two counts relate, add a declaration before calling `inspect()`. For example, each row below describes a different housing area, and the room and household counts cover the same area.
+
+```python
+housing = pd.DataFrame({
+    "area_id": [1, 2, 3],
+    "total_rooms": [2.0, 30.0, 0.0],
+    "households": [1.0, 10.0, 0.0],
+})
+housing.attrs["oribi_measure_pairs"] = [{
+    "kind": "count_ratio",
+    "numerator": "total_rooms",
+    "denominator": "households",
+    "numerator_unit": "rooms",
+    "denominator_unit": "household",
+    "comparable": True,
+    "partition_by": "area_id",
+}]
+context = inspect(housing)
+```
+
+`comparable=True` declares consistent count definitions and a common population for the two counts on each row. `partition_by` identifies disjoint observations and can be a column name or a list of names for a composite grain. Oribi checks for complete, unique keys and complete nonnegative whole counts. Source metadata establishes comparability and non-overlap. Uniqueness and correlation alone cannot establish either.
+
+- `part_to_whole` reports a directional relationship when the units match, each part is at most its whole, and at least one part is smaller.
+- `count_ratio` requires two additive counts. It produces a ratio of totals, `32 / 11` rooms per household in this example. Zero denominators are valid on rows where both counts are zero. An entirely zero denominator, a positive numerator with a zero denominator, missing counts, or evidence of a coarser measure grain causes Oribi to omit the declared ratio. Generated SQL also guards a zero denominator total with `NULLIF`.
+
+Declarations use the profile's exact row and key-width limits and the remaining relationship budget. Oribi checks at most half of `max_relationship_columns` declarations and requires at least two rows. Ratios attach their units and verified grain as evidence.
+
 ## Choose an output format
 
 A `DatasetContext` can be rendered for different uses:

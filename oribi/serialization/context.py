@@ -168,6 +168,13 @@ def _relationship_lines(context: Any) -> list[str]:
             )
         else:
             evidence = relation.evidence[0].statement if relation.evidence else "observed value mapping"
+            if relation.kind in {"part_to_whole", "count_ratio"}:
+                label = "declared part-to-whole" if relation.kind == "part_to_whole" else "declared count ratio inputs"
+                lines.append(
+                    f"- {_compact_column_label(relation.source_column)} → "
+                    f"{_compact_column_label(relation.target_column)}: {label} ({evidence})"
+                )
+                continue
             if relation.kind == "approximate_mapping":
                 lines.append(
                     f"- {_compact_column_label(relation.source_column)} → {_compact_column_label(relation.target_column)}: approximate mapping only "

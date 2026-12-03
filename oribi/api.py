@@ -13,6 +13,7 @@ from .models.evidence import CategoricalContext, Warning
 from .models.profile import DatasetProfile, IndexContext
 from .profiling.cardinality import profile_cardinality
 from .profiling.columns import profile_column
+from .profiling.measure_pairs import declared_measure_relationships
 from .profiling.observations import AnalysisSession
 from .profiling.relationships import (
     detect_metric_grain_facts,
@@ -21,7 +22,7 @@ from .profiling.relationships import (
 )
 from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
-from .reasoning.metrics import infer_metrics
+from .reasoning.metrics import infer_metrics, is_additive_measure
 from .reasoning.rules import dataset_warnings, reason_column
 from .reasoning.semantic import infer_semantic
 from .reasoning.summaries import summary_recommendations
@@ -113,6 +114,8 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     searches, cross-column relationship scans, or SQL metrics.
     Source declarations in ``df.attrs["oribi_summary_statistics"]`` can
     qualify aggregation guidance for numeric group summaries.
+    Source declarations in ``df.attrs["oribi_measure_pairs"]`` can support
+    validated relationships and ratios over disjoint count observations.
     """
     if options is None:
         options = ProfileOptions()
@@ -270,6 +273,24 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         max_rows=options.max_exact_rows,
         max_columns=options.max_relationship_columns,
     )
+    if "oribi_measure_pairs" in df.attrs:
+        repeated_measures = {measure for _, measure in grain_facts.entity_constant_measures}
+        relationships += declared_measure_relationships(
+            df,
+            observations,
+            additive_names={
+                column.name for column in metric_columns
+                if is_additive_measure(column)
+                and column.name not in repeated_measures
+                and column.name not in grain_facts.partially_covered_measures
+            },
+            max_rows=options.max_exact_rows,
+            max_pairs=min(
+                options.max_relationships - len(relationships),
+                options.max_relationship_columns // 2,
+            ),
+            max_grain_columns=options.max_key_columns,
+        )
     metrics = infer_metrics(
         metric_columns,
         grain=grain,

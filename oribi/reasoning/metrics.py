@@ -369,7 +369,7 @@ def _sql_per_entity_sum_numerator(
     return f"1.0 * SUM({inner})" if is_decimal else f"SUM({inner})"
 
 
-def _is_additive_measure(col: ColumnContext) -> bool:
+def is_additive_measure(col: ColumnContext) -> bool:
     return col.semantic.role == "measure" and any(
         rec.operation == "SUM" and rec.disposition == "recommended" for rec in col.recommendations
     )
@@ -1414,6 +1414,41 @@ def _infer_measure_ratios(
     return [candidate for candidate in results if candidate is not None]
 
 
+def _declared_count_ratios(
+    relationships: Sequence[RelationshipContext],
+    additive_measures: Sequence[ColumnContext],
+    constant_measures: frozenset[tuple[str, str]],
+) -> list[_Candidate]:
+    by_name = {col.name: col for col in additive_measures}
+    repeated_measures = {measure for _, measure in constant_measures}
+    results: list[_Candidate] = []
+    for relation in relationships:
+        if relation.kind != "count_ratio":
+            continue
+        numerator = by_name.get(relation.source_column)
+        denominator = by_name.get(relation.target_column)
+        if numerator is None or denominator is None:
+            continue
+        if numerator.name in repeated_measures or denominator.name in repeated_measures:
+            continue
+        details = relation.evidence[0].details
+        grain = ", ".join(details["grain"])
+        units = f"{details['numerator_unit']} per {details['denominator_unit']}"
+        name = f"{_measure_slug(numerator.name)}_per_{_measure_slug(denominator.name)}"
+        results.append(((0, -relation.confidence, name), MetricDefinition(
+            name=name,
+            label=units,
+            kind="measure_ratio",
+            sql=f"{_sql_sum_numerator(numerator)} / NULLIF(SUM({_sql_col(denominator.name)}), 0)",
+            columns=(numerator.name, denominator.name),
+            confidence=relation.confidence,
+            rationale=f"Ratio of totals ({units}) across disjoint observations identified by {grain}.",
+            evidence=relation.evidence,
+            caveats=("Use comparable, non-overlapping observations with both counts present. A zero denominator total returns NULL.",),
+        )))
+    return results
+
+
 def infer_metrics(
     columns: Sequence[ColumnContext],
     *,
@@ -1461,7 +1496,7 @@ def infer_metrics(
         and _observed_count(col, row_count) > 0
     ]
     additive_measures = [
-        col for col in columns if _is_additive_measure(col) and _observed_count(col, row_count) > 0
+        col for col in columns if is_additive_measure(col) and _observed_count(col, row_count) > 0
     ]
     if not identifiers and not additive_measures:
         return ()
@@ -1510,7 +1545,12 @@ def infer_metrics(
         for col in additive_measures:
             unverified_measures.setdefault(col.name, "unsupported")
 
+    declared_ratios = _declared_count_ratios(
+        relationships, additive_measures, frozen_constant_measures,
+    )
+    declared_pairs = {metric.columns for _, metric in declared_ratios}
     candidates: list[_Candidate] = [
+        *declared_ratios,
         *_infer_entity_counts(
             identifiers,
             grain_cols=grain_cols,
@@ -1553,7 +1593,7 @@ def infer_metrics(
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),
-        *_infer_measure_ratios(
+        *(candidate for candidate in _infer_measure_ratios(
             additive_measures,
             col_by_name,
             grain_cols=grain_cols,
@@ -1562,7 +1602,7 @@ def infer_metrics(
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
             paired_row_counts={frozenset((left, right)): count for left, right, count in measure_pair_counts},
-        ),
+        ) if candidate[1].columns[:2] not in declared_pairs),
     ]
     if not candidates:
         return ()
