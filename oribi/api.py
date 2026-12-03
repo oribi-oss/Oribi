@@ -175,6 +175,11 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         df, key_names, stats, structural_roles,
         max_columns=options.max_key_columns, max_exact_rows=options.max_exact_rows,
         exact_distinct=exact_distinct,
+        named_identifiers={
+            name for name in key_names
+            if exact_distinct[name] and structural_roles.get(name) == "identifier"
+            and any(evidence.code == "name_identifier_hint" for evidence in semantics[name].evidence)
+        },
     )
     cardinalities = {
         name: profile_cardinality(obs.series, nrows, obs.fallback_counts)

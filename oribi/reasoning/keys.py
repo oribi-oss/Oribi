@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from itertools import combinations
 
 import pandas as pd
@@ -191,6 +192,7 @@ def detect_keys(
     max_columns: int = 8,
     max_exact_rows: int = 100_000,
     exact_distinct: Mapping[str, bool] | None = None,
+    named_identifiers: set[str] | None = None,
 ) -> tuple[tuple[KeyCandidate, ...], GrainContext]:
     """Collect candidate keys and preserve ambiguity among unique native timestamps."""
     candidates = detect_candidate_keys(
@@ -215,8 +217,12 @@ def detect_keys(
         and stats[name].missing_count == 0
     )
     if row_count and len(unique_timestamps) > 1:
-        return candidates, _resolve_temporal_ambiguity(
+        grain = _resolve_temporal_ambiguity(
             grain_candidates, roles, stats, row_count, unique_timestamps,
+        )
+        return candidates, _with_key_violations(
+            grain, grain_candidates, roles, stats, row_count, named_identifiers or set(),
+            allow_reselect=False,
         )
 
     # Retain redundant pairs as diagnostics, but a unique native timestamp
@@ -283,7 +289,62 @@ def detect_keys(
             grain = _undetermined_grain(frame, max_exact_rows, bool(grain_candidates), row_positions)
     else:
         grain = _undetermined_grain(frame, max_exact_rows, bool(grain_candidates), row_positions)
-    return candidates, grain
+    return candidates, _with_key_violations(
+        grain, grain_candidates, roles, stats, row_count, named_identifiers or set(),
+    )
+
+
+def _with_key_violations(
+    grain: GrainContext,
+    candidates: tuple[KeyCandidate, ...],
+    roles: dict[str, str],
+    stats: Mapping[str, StatisticsContext],
+    row_count: int,
+    named_identifiers: set[str],
+    *,
+    allow_reselect: bool = True,
+) -> GrainContext:
+    """Distinguish repeatable entity labels from verified observation keys."""
+    evidence = []
+    plausible = False
+    for name in sorted(named_identifiers):
+        column = stats[name]
+        if not 1 < column.distinct_count < row_count:
+            continue
+        duplicates = row_count - column.missing_count - column.distinct_count
+        evidence.append(Evidence(
+            "unverified_named_key",
+            f"{name} is a key candidate with {duplicates} duplicate and "
+            f"{column.missing_count} missing observations",
+            {
+                "columns": (name,),
+                "duplicate_count": duplicates,
+                "missing_count": column.missing_count,
+                "verified_unique": False,
+            },
+        ))
+        plausible |= column.distinct_count > duplicates + column.missing_count
+
+    if not evidence:
+        return grain
+    if allow_reselect and len(grain.columns) == 1:
+        chosen = grain.columns[0]
+        if chosen not in named_identifiers and roles.get(chosen) != "temporal":
+            supported_pairs = tuple(
+                candidate for candidate in candidates
+                if candidate.kind == "composite" and candidate.verified_unique
+                and named_identifiers.intersection(candidate.columns)
+                and all(stats[name].distinct_count < row_count for name in candidate.columns)
+            )
+            if supported_pairs:
+                grain = select_grain(supported_pairs, roles)
+            elif plausible:
+                grain = GrainContext("undetermined", None, (), 0.0, (Evidence(
+                    "ambiguous_named_key",
+                    "A unique field distinguishes rows, while a named identifier has unresolved collisions or missing values",
+                    {"columns": (chosen,)},
+                ),))
+    return replace(grain, evidence=(*grain.evidence, *evidence))
 
 
 def _resolve_temporal_ambiguity(
