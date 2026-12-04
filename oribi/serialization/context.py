@@ -5,8 +5,8 @@ from datetime import date, datetime, time
 from numbers import Integral, Number
 from typing import Any, NamedTuple, SupportsInt
 
-from ..models.evidence import Warning
-from .aggregations import aggregation_conditions
+from ..models.evidence import MetricDefinition, Warning
+from .aggregations import aggregation_conditions, format_temporal_evidence_condition
 from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
 
@@ -307,6 +307,10 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             c == dedup_caveat
             or "was not checked for repeated higher-grain values" in c
             or "could not be checked for repeated higher-grain values" in c
+            or "takes one distinct value per repeated " in c
+            or "takes one distinct value across " in c
+            or "confirm the intended observation grain before summing" in c
+            or "for repeated timestamp-grain values" in c
             or "confirm that each row represents a disjoint observation" in c
             or "pre-sum float64 promotion" in c
             or c.startswith("Paired observation coverage for ")
@@ -322,6 +326,51 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
         evidence = f" · {' '.join(details)}" if details else ""
         lines.append(_OptionalText(line, evidence=evidence) if evidence else line)
     return lines
+
+
+def _temporal_guidance_note(metrics: Sequence[MetricDefinition], col_name: str) -> str | None:
+    """Summarize temporal-grain ambiguity or scan-skip caveats for compact column guidance."""
+    relevant = [
+        metric
+        for metric in metrics
+        if metric.kind == "measure_total" and metric.columns == (col_name,)
+    ]
+    if not relevant:
+        relevant = [
+            metric
+            for metric in metrics
+            if metric.kind in {"measure_per_entity", "measure_ratio"} and col_name in metric.columns
+        ]
+    if not relevant:
+        return None
+    col_prefix = f"{col_name} "
+    parts: list[str] = []
+    for metric in relevant:
+        for ev in metric.evidence:
+            if (
+                ev.code in {"measure_constant_per_temporal", "measure_partially_constant_per_temporal"}
+                and ev.statement.startswith(col_prefix)
+            ):
+                note = format_temporal_evidence_condition(ev)
+                if note is not None and note not in parts:
+                    parts.append(note)
+        for caveat in metric.caveats:
+            if caveat.startswith(col_prefix) and "for repeated timestamp-grain values" in caveat:
+                if "max_exact_rows" in caveat:
+                    note = "repeated timestamps unchecked (max_exact_rows)—verify grain"
+                elif "max_relationship_columns is 0" in caveat:
+                    note = "repeated timestamps unchecked (max_relationship_columns=0)—verify grain"
+                elif "max_relationship_columns" in caveat:
+                    note = "repeated timestamps unchecked (max_relationship_columns)—verify grain"
+                elif "all repeating timestamps" in caveat:
+                    note = "repeated timestamps unchecked (unsupported)—verify grain"
+                else:
+                    note = "repeated timestamps unchecked—verify grain"
+                if note not in parts:
+                    parts.append(note)
+        if parts:
+            break
+    return "; ".join(parts) if parts else None
 
 
 def _format_range_value(value: Any) -> str:
@@ -456,10 +505,33 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         if aggregations or inappropriate:
             # Keep the restrictions and qualifications attached when space is tight.
             operations_line = aggregation_line if aggregations else ""
+            has_temporal_evidence = any(
+                ev.code in {
+                    "measure_constant_per_temporal",
+                    "measure_partially_constant_per_temporal",
+                    "temporal_grain_unchecked",
+                }
+                for rec in aggregations
+                for ev in rec.evidence
+            )
+            temporal_note = (
+                _temporal_guidance_note(context.metrics, col.name)
+                if aggregations and not has_temporal_evidence
+                else None
+            )
+            if temporal_note:
+                operations_line = f"{operations_line} · Caveat: {temporal_note}"
             if inappropriate:
                 operations_line = f"{operations_line} | {inappropriate_line}" if operations_line else inappropriate_line
-            guidance.append((bool(inappropriate) or any(rec.disposition == "caution" for rec in aggregations),
-                             f"- {label}: {operations_line}"))
+            guidance.append(
+                (
+                    bool(inappropriate)
+                    or has_temporal_evidence
+                    or bool(temporal_note)
+                    or any(rec.disposition == "caution" for rec in aggregations),
+                    f"- {label}: {operations_line}",
+                )
+            )
         optional_values = ""
         if include_values and col.categories is not None:
             optional_values = "\n" + format_categories(col.categories, s.distinct_count)

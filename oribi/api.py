@@ -22,7 +22,11 @@ from .profiling.relationships import (
 )
 from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
-from .reasoning.metrics import infer_metrics, is_additive_measure
+from .reasoning.metrics import (
+    annotate_temporal_sum_recommendations,
+    infer_metrics,
+    is_additive_measure,
+)
 from .reasoning.rules import dataset_warnings, reason_column
 from .reasoning.semantic import column_name_words, has_explicit_identifier_name, infer_semantic
 from .reasoning.summaries import summary_recommendations
@@ -278,6 +282,12 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         and column.statistics.distinct_count < cardinalities[column.name].observed_count
         for column in columns
     )
+    has_unsupported_repeating_temporal = any(
+        not exact_distinct[column.name]
+        and column.semantic.role == "temporal"
+        and 1 <= column.statistics.distinct_count < cardinalities[column.name].observed_count
+        for column in columns
+    )
     grain_facts = detect_metric_grain_facts(
         df,
         metric_columns,
@@ -318,6 +328,26 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         measure_pair_counts=grain_facts.measure_pair_counts,
         entities_without_measure=grain_facts.entities_without_measure,
         has_unsupported_repeating_id=has_unsupported_repeating_id,
+        temporal_repeated_measures=grain_facts.temporal_repeated_measures,
+        unchecked_temporal_measures=grain_facts.unchecked_temporal_measures,
+        entity_temporal_repeated_measures=grain_facts.entity_temporal_repeated_measures,
+        entity_unchecked_temporal_measures=grain_facts.entity_unchecked_temporal_measures,
+        has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
+    )
+    columns = list(
+        annotate_temporal_sum_recommendations(
+            columns,
+            metric_columns,
+            grain=grain,
+            relationships=relationships,
+            row_count=nrows,
+            entity_constant_measures=grain_facts.entity_constant_measures,
+            entity_determinants=grain_facts.entity_determinants,
+            metric_grain_skip_reason=grain_facts.skip_reason,
+            temporal_repeated_measures=grain_facts.temporal_repeated_measures,
+            unchecked_temporal_measures=grain_facts.unchecked_temporal_measures,
+            has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
+        )
     )
     return DatasetContext(
         profile=DatasetProfile(

@@ -6,6 +6,7 @@ from functools import cache
 from itertools import combinations
 from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
 
 from ..models.context import ColumnContext
@@ -528,8 +529,33 @@ def _col_observed_count(col: ColumnContext, row_count: int) -> int:
     return max(0, row_count - col.statistics.missing_count)
 
 
+class TemporalMeasureFact(NamedTuple):
+    """Observed repeated-timestamp single-value constancy for an additive measure."""
+
+    temporal_column: str
+    measure_column: str
+    paired_count: int
+    measure_observed_count: int
+    constant_timestamp_count: int
+    conflicting_timestamp_count: int = 0
+    temporal_distinct_count: int | None = None
+
+
+class EntityTemporalMeasureFact(NamedTuple):
+    """Observed repeated-timestamp constancy scoped to rows with a non-null entity ID."""
+
+    entity_column: str
+    temporal_column: str
+    measure_column: str
+    paired_count: int
+    measure_observed_count: int
+    constant_timestamp_count: int
+    conflicting_timestamp_count: int = 0
+    temporal_distinct_count: int | None = None
+
+
 class MetricGrainFacts(NamedTuple):
-    """Observed entity-grain measure facts and any scan skip or support limits."""
+    """Observed entity-grain and temporal-grain measure facts and scan limits."""
 
     entity_constant_measures: frozenset[tuple[str, str]] = frozenset()
     entity_determinants: frozenset[tuple[str, str]] = frozenset()
@@ -539,6 +565,227 @@ class MetricGrainFacts(NamedTuple):
     unchecked_measures: tuple[tuple[str, str], ...] = ()
     measure_pair_counts: tuple[tuple[str, str, int], ...] = ()
     entities_without_measure: tuple[tuple[str, str, int], ...] = ()
+    temporal_repeated_measures: tuple[TemporalMeasureFact, ...] = ()
+    unchecked_temporal_measures: tuple[tuple[str, str], ...] = ()
+    entity_temporal_repeated_measures: tuple[EntityTemporalMeasureFact, ...] = ()
+    entity_unchecked_temporal_measures: tuple[tuple[str, str, str], ...] = ()
+
+
+class _PreparedTemporalGroups(NamedTuple):
+    all_codes: np.ndarray
+    valid_ts_mask: np.ndarray
+    base_mask: np.ndarray | None
+    base_count: int
+    distinct_ts_count: int
+    sorted_pos: np.ndarray
+    sorted_codes: np.ndarray
+    sorted_group_id: np.ndarray
+    num_groups: int
+
+
+def _prepare_temporal_groups(series: pd.Series) -> _PreparedTemporalGroups:
+    codes, uniques = pd.factorize(series, use_na_sentinel=True)
+    codes_arr = np.asarray(codes, dtype=np.intp)
+    valid_ts_mask = codes_arr >= 0
+    base_count = int(len(codes_arr))
+    distinct_ts_count = int(len(uniques))
+    valid_idx = np.flatnonzero(valid_ts_mask)
+    if len(valid_idx) == 0:
+        empty = np.empty(0, dtype=np.intp)
+        return _PreparedTemporalGroups(
+            codes_arr, valid_ts_mask, None, base_count, distinct_ts_count, empty, empty, empty, 0
+        )
+    ts_counts = np.bincount(codes_arr[valid_idx])
+    cand_pos = valid_idx[ts_counts[codes_arr[valid_idx]] >= 2]
+    if len(cand_pos) == 0:
+        empty = np.empty(0, dtype=np.intp)
+        return _PreparedTemporalGroups(
+            codes_arr, valid_ts_mask, None, base_count, distinct_ts_count, empty, empty, empty, 0
+        )
+    cand_codes = codes_arr[cand_pos]
+    order = np.argsort(cand_codes, kind="mergesort")
+    sorted_pos = cand_pos[order]
+    sorted_codes = cand_codes[order]
+    is_new = np.empty(len(sorted_codes), dtype=bool)
+    is_new[0] = True
+    is_new[1:] = sorted_codes[1:] != sorted_codes[:-1]
+    sorted_group_id = np.cumsum(is_new, dtype=np.intp) - 1
+    num_groups = int(sorted_group_id[-1]) + 1
+    return _PreparedTemporalGroups(
+        codes_arr,
+        valid_ts_mask,
+        None,
+        base_count,
+        distinct_ts_count,
+        sorted_pos,
+        sorted_codes,
+        sorted_group_id,
+        num_groups,
+    )
+
+
+def _filter_prepared_temporal_groups(
+    prepared: _PreparedTemporalGroups,
+    row_filter: np.ndarray,
+) -> _PreparedTemporalGroups:
+    filtered_valid_mask = prepared.valid_ts_mask & row_filter
+    base_count = int(row_filter.sum())
+    filtered_distinct = (
+        int((np.bincount(prepared.all_codes[filtered_valid_mask]) > 0).sum())
+        if filtered_valid_mask.any()
+        else 0
+    )
+    if len(prepared.sorted_pos) == 0 or not filtered_valid_mask.any():
+        empty = np.empty(0, dtype=np.intp)
+        return _PreparedTemporalGroups(
+            prepared.all_codes,
+            filtered_valid_mask,
+            row_filter,
+            base_count,
+            filtered_distinct,
+            empty,
+            empty,
+            empty,
+            0,
+        )
+    keep = row_filter[prepared.sorted_pos]
+    sub_pos = prepared.sorted_pos[keep]
+    if len(sub_pos) < 2:
+        empty = np.empty(0, dtype=np.intp)
+        return _PreparedTemporalGroups(
+            prepared.all_codes,
+            filtered_valid_mask,
+            row_filter,
+            base_count,
+            filtered_distinct,
+            empty,
+            empty,
+            empty,
+            0,
+        )
+    sub_codes = prepared.sorted_codes[keep]
+    same_next = sub_codes[1:] == sub_codes[:-1]
+    if not same_next.any():
+        empty = np.empty(0, dtype=np.intp)
+        return _PreparedTemporalGroups(
+            prepared.all_codes,
+            filtered_valid_mask,
+            row_filter,
+            base_count,
+            filtered_distinct,
+            empty,
+            empty,
+            empty,
+            0,
+        )
+    is_new_raw = np.empty(len(sub_codes), dtype=bool)
+    is_new_raw[0] = True
+    is_new_raw[1:] = ~same_next
+    starts = np.flatnonzero(is_new_raw)
+    ends = np.append(starts[1:], len(sub_codes))
+    multi_run = (ends - starts) >= 2
+    if multi_run.all():
+        cand_pos = sub_pos
+        cand_codes = sub_codes
+        sorted_group_id = np.cumsum(is_new_raw, dtype=np.intp) - 1
+        num_groups = int(sorted_group_id[-1]) + 1
+    else:
+        run_id_raw = np.cumsum(is_new_raw, dtype=np.intp) - 1
+        in_multi = multi_run[run_id_raw]
+        cand_pos = sub_pos[in_multi]
+        cand_codes = sub_codes[in_multi]
+        is_new = np.empty(len(cand_codes), dtype=bool)
+        is_new[0] = True
+        is_new[1:] = cand_codes[1:] != cand_codes[:-1]
+        sorted_group_id = np.cumsum(is_new, dtype=np.intp) - 1
+        num_groups = int(sorted_group_id[-1]) + 1
+    return _PreparedTemporalGroups(
+        prepared.all_codes,
+        filtered_valid_mask,
+        row_filter,
+        base_count,
+        filtered_distinct,
+        cand_pos,
+        cand_codes,
+        sorted_group_id,
+        num_groups,
+    )
+
+
+def _measure_values_array(series: pd.Series) -> np.ndarray:
+    if isinstance(series.dtype, np.dtype):
+        return series.to_numpy(copy=False)
+    arr = series.to_numpy(copy=False)
+    if isinstance(arr, np.ndarray):
+        # Preserve lossless Python ints for nullable Int64/UInt64 with pd.NA (pandas coerces to float64).
+        if pd.api.types.is_integer_dtype(series.dtype) and arr.dtype.kind not in ("i", "u"):
+            return np.asarray(series.to_numpy(dtype=object))
+        return arr
+    return np.asarray(series.to_numpy(dtype=object))
+
+
+def _evaluate_temporal_measure(
+    prepared: _PreparedTemporalGroups,
+    m_vals: np.ndarray,
+    m_notna: np.ndarray | None,
+) -> tuple[int, int, int, int] | None:
+    if len(prepared.sorted_pos) == 0:
+        return None
+    if m_notna is None:
+        sorted_vals = m_vals[prepared.sorted_pos]
+        same_group = prepared.sorted_codes[1:] == prepared.sorted_codes[:-1]
+        diffs = np.asarray(sorted_vals[1:] != sorted_vals[:-1], dtype=bool) & same_group
+        if not diffs.any():
+            constant_ts = prepared.num_groups
+            conflicting_ts = 0
+        else:
+            conflicts = np.bincount(
+                prepared.sorted_group_id[:-1],
+                weights=diffs,
+                minlength=prepared.num_groups,
+            )
+            conflicting_ts = int((conflicts > 0).sum())
+            constant_ts = prepared.num_groups - conflicting_ts
+        if constant_ts == 0:
+            return None
+        paired_count = int(prepared.valid_ts_mask.sum())
+        return paired_count, prepared.base_count, constant_ts, conflicting_ts
+
+    active_mask = m_notna if prepared.base_mask is None else (m_notna & prepared.base_mask)
+    keep = m_notna[prepared.sorted_pos]
+    sub_pos = prepared.sorted_pos[keep]
+    if len(sub_pos) < 2:
+        return None
+    sub_codes = prepared.sorted_codes[keep]
+    same_group = sub_codes[1:] == sub_codes[:-1]
+    if not same_group.any():
+        return None
+    is_new = np.empty(len(sub_codes), dtype=bool)
+    is_new[0] = True
+    is_new[1:] = ~same_group
+    run_id = np.cumsum(is_new, dtype=np.intp) - 1
+    num_runs = int(run_id[-1]) + 1
+    starts = np.flatnonzero(is_new)
+    ends = np.append(starts[1:], len(sub_codes))
+    multi = (ends - starts) >= 2
+    if not multi.any():
+        return None
+    sub_vals = m_vals[sub_pos]
+    diffs = np.asarray(sub_vals[1:] != sub_vals[:-1], dtype=bool) & same_group
+    if not diffs.any():
+        constant_ts = int(multi.sum())
+        conflicting_ts = 0
+    else:
+        conflict_runs = (
+            np.bincount(run_id[:-1], weights=diffs, minlength=num_runs) > 0
+        )
+        constant_ts = int((multi & ~conflict_runs).sum())
+        conflicting_ts = int((multi & conflict_runs).sum())
+    if constant_ts == 0:
+        return None
+    observed_count = int(active_mask.sum())
+    paired_count = int((active_mask & prepared.valid_ts_mask).sum())
+    return paired_count, observed_count, constant_ts, conflicting_ts
 
 
 def detect_metric_grain_facts(
@@ -549,15 +796,16 @@ def detect_metric_grain_facts(
     max_rows: int = 100_000,
     max_columns: int = 40,
 ) -> MetricGrainFacts:
-    """Collect entity-grain measure constancy, determinant, and multi-parent facts.
+    """Collect entity- and temporal-grain measure constancy, determinant, and multi-parent facts.
 
-    Also returns the names of measures that repeat under an incomplete
-    determinant, so losing the determinant cannot trigger a raw sum, along
-    with any scan skip reason or per-measure support limits. Pair counts record
-    joint observations among the bounded additive measures; absent pairs were
-    not checked, rather than observed to have zero overlap.
-    Entities without a measure are counted only for identifier and measure
-    pairs inside the scan limits and are reported only when observed.
+    All exact groupby scans are bounded by ``max_rows`` and ``max_columns`` (at most
+    ``max_columns`` identifiers, ``max_columns`` temporal columns, and ``max_columns``
+    additive measures). Also returns the names of measures that repeat under an
+    incomplete entity determinant, temporal repetition ambiguity facts, and any scan
+    skip or per-measure truncation reasons. Pair counts record joint observations among
+    the bounded additive measures; absent pairs were not checked, rather than observed
+    to have zero overlap. Entities without a measure are counted only for identifier
+    and measure pairs inside the scan limits and are reported only when observed.
     """
     row_count = len(frame)
     if row_count == 0:
@@ -700,6 +948,158 @@ def detect_metric_grain_facts(
         if not parents_per_child.empty and int(parents_per_child.max()) > 1:
             multi_parent_pairs.add((parent_name, child_name))
 
+    all_temporals = sorted(
+        (
+            col
+            for col in columns
+            if col.semantic.role == "temporal"
+            and col.statistics.distinct_count >= 1
+            and _col_observed_count(col, row_count) > 0
+        ),
+        key=lambda col: col.name,
+    )
+    temporals = all_temporals[:max_columns]
+    repeating_temporal_names = {
+        col.name
+        for col in temporals
+        if col.statistics.distinct_count < _col_observed_count(col, row_count)
+    }
+    unchecked_temporal_measures: dict[str, set[str]] = {}
+    entity_unchecked_temporal_measures: dict[tuple[str, str], set[str]] = {}
+    skipped_repeating_temporals = any(
+        col.statistics.distinct_count < _col_observed_count(col, row_count)
+        for col in all_temporals[max_columns:]
+    )
+    missing_identifiers = [col for col in identifiers if col.statistics.missing_count > 0]
+    if skipped_repeating_temporals:
+        for col in all_additive_measures:
+            unchecked_temporal_measures.setdefault(col.name, set()).add("max_relationship_columns")
+            for id_col in missing_identifiers:
+                entity_unchecked_temporal_measures.setdefault(
+                    (id_col.name, col.name), set()
+                ).add("max_relationship_columns")
+    elif repeating_temporal_names:
+        for col in all_additive_measures[max_columns:]:
+            unchecked_temporal_measures.setdefault(col.name, set()).add("max_relationship_columns")
+            for id_col in missing_identifiers:
+                entity_unchecked_temporal_measures.setdefault(
+                    (id_col.name, col.name), set()
+                ).add("max_relationship_columns")
+
+    if repeating_temporal_names or skipped_repeating_temporals:
+        for id_col in all_identifiers[max_columns:]:
+            if id_col.statistics.missing_count > 0:
+                for col in all_additive_measures:
+                    entity_unchecked_temporal_measures.setdefault(
+                        (id_col.name, col.name), set()
+                    ).add("max_relationship_columns")
+
+    prepared_temporals: dict[str, _PreparedTemporalGroups] = {}
+    for temporal_col in temporals:
+        if temporal_col.name not in repeating_temporal_names:
+            continue
+        try:
+            prepared_temporals[temporal_col.name] = _prepare_temporal_groups(frame[temporal_col.name])
+        except (TypeError, ValueError):
+            for measure_col in additive_measures:
+                unchecked_temporal_measures.setdefault(measure_col.name, set()).add("unsupported")
+                for id_col in missing_identifiers:
+                    entity_unchecked_temporal_measures.setdefault(
+                        (id_col.name, measure_col.name), set()
+                    ).add("unsupported")
+
+    measure_arrays: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+    if prepared_temporals:
+        for measure_col in additive_measures:
+            has_missing = measure_col.statistics.missing_count > 0
+            try:
+                m_vals = _measure_values_array(frame[measure_col.name])
+                m_notna: np.ndarray | None = None
+                if has_missing:
+                    presence = measure_presence.get(measure_col.name)
+                    if presence is None:
+                        presence = frame[measure_col.name].notna()
+                    m_notna = presence.to_numpy(dtype=bool, copy=False)
+                measure_arrays[measure_col.name] = (m_vals, m_notna)
+            except (TypeError, ValueError):
+                unchecked_temporal_measures.setdefault(measure_col.name, set()).add("unsupported")
+                for id_col in missing_identifiers:
+                    entity_unchecked_temporal_measures.setdefault(
+                        (id_col.name, measure_col.name), set()
+                    ).add("unsupported")
+
+    pair_count = len(prepared_temporals) * len(measure_arrays)
+    entity_budget = max_columns * max_columns
+    max_scanned_entities = (entity_budget // pair_count) if pair_count > 0 else len(missing_identifiers)
+    scanned_missing_identifiers = missing_identifiers[:max_scanned_entities]
+    for id_col in missing_identifiers[max_scanned_entities:]:
+        for col in all_additive_measures:
+            entity_unchecked_temporal_measures.setdefault(
+                (id_col.name, col.name), set()
+            ).add("max_relationship_columns")
+
+    entity_masks: dict[str, np.ndarray] = {}
+    if prepared_temporals and scanned_missing_identifiers:
+        for id_col in scanned_missing_identifiers:
+            try:
+                entity_masks[id_col.name] = frame[id_col.name].notna().to_numpy(dtype=bool, copy=False)
+            except (TypeError, ValueError):
+                for measure_col in additive_measures:
+                    entity_unchecked_temporal_measures.setdefault(
+                        (id_col.name, measure_col.name), set()
+                    ).add("unsupported")
+
+    temporal_repeated_measures: list[TemporalMeasureFact] = []
+    entity_temporal_repeated_measures: list[EntityTemporalMeasureFact] = []
+    for temporal_name, prepared in prepared_temporals.items():
+        if len(prepared.sorted_pos) == 0:
+            continue
+        for measure_name, (m_vals, m_notna) in measure_arrays.items():
+            try:
+                result = _evaluate_temporal_measure(prepared, m_vals, m_notna)
+            except (TypeError, ValueError):
+                unchecked_temporal_measures.setdefault(measure_name, set()).add("unsupported")
+            else:
+                if result is not None:
+                    paired_count, observed_count, constant_ts, conflicting_ts = result
+                    temporal_repeated_measures.append(
+                        TemporalMeasureFact(
+                            temporal_column=temporal_name,
+                            measure_column=measure_name,
+                            paired_count=paired_count,
+                            measure_observed_count=observed_count,
+                            constant_timestamp_count=constant_ts,
+                            conflicting_timestamp_count=conflicting_ts,
+                            temporal_distinct_count=prepared.distinct_ts_count,
+                        )
+                    )
+        for id_name, id_mask in entity_masks.items():
+            filtered_prepared = _filter_prepared_temporal_groups(prepared, id_mask)
+            if len(filtered_prepared.sorted_pos) == 0:
+                continue
+            for measure_name, (m_vals, m_notna) in measure_arrays.items():
+                try:
+                    id_result = _evaluate_temporal_measure(filtered_prepared, m_vals, m_notna)
+                except (TypeError, ValueError):
+                    entity_unchecked_temporal_measures.setdefault(
+                        (id_name, measure_name), set()
+                    ).add("unsupported")
+                else:
+                    if id_result is not None:
+                        paired_count, observed_count, constant_ts, conflicting_ts = id_result
+                        entity_temporal_repeated_measures.append(
+                            EntityTemporalMeasureFact(
+                                entity_column=id_name,
+                                temporal_column=temporal_name,
+                                measure_column=measure_name,
+                                paired_count=paired_count,
+                                measure_observed_count=observed_count,
+                                constant_timestamp_count=constant_ts,
+                                conflicting_timestamp_count=conflicting_ts,
+                                temporal_distinct_count=filtered_prepared.distinct_ts_count,
+                            )
+                        )
+
     return MetricGrainFacts(
         frozenset(entity_constant_measures),
         frozenset(entity_determinants),
@@ -709,4 +1109,20 @@ def detect_metric_grain_facts(
         tuple(sorted(unchecked_measures.items())),
         measure_pair_counts,
         tuple(entities_without_measure),
+        tuple(sorted(temporal_repeated_measures)),
+        tuple(
+            sorted(
+                (measure_name, reason)
+                for measure_name, reasons in unchecked_temporal_measures.items()
+                for reason in reasons
+            )
+        ),
+        tuple(sorted(entity_temporal_repeated_measures)),
+        tuple(
+            sorted(
+                (id_name, m_name, reason)
+                for (id_name, m_name), reasons in entity_unchecked_temporal_measures.items()
+                for reason in reasons
+            )
+        ),
     )

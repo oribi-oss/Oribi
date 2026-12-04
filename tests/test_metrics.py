@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import date
 from decimal import Decimal
 
 import pandas as pd
@@ -1685,3 +1686,913 @@ def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_
     float_aov = _metric(inspect(float_df), "average_order_value")
     assert float_aov.sql == "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
     assert not any("2^53" in caveat for caveat in float_aov.caveats)
+
+
+def test_repeated_hourly_traffic_measure_attaches_caveat_without_rewriting_sql():
+    frame = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                ]
+            ),
+            "weather_description": ["clear", "clouds", "rain", "fog", "mist", "haze"],
+            "traffic_volume": [100.0, 100.0, 200.0, 300.0, 300.0, 400.0],
+        }
+    )
+    assert int(frame.duplicated().sum()) == 0
+
+    ctx = inspect(frame)
+    metric = _metric(ctx, "total_traffic_volume")
+    assert metric.sql == "SUM(traffic_volume)"
+    assert metric.columns == ("traffic_volume",)
+    assert _eval_sql(frame, metric.sql) == 1400.0
+
+    ev = next(item for item in metric.evidence if item.code == "measure_constant_per_temporal")
+    assert ev.details["temporal_column"] == "date_time"
+    assert ev.details["constant_timestamp_count"] == 2
+    assert ev.details["conflicting_timestamp_count"] == 0
+    assert ev.details["repeated_timestamp_count"] == 2
+    assert ev.details["paired_count"] == 6
+    assert ev.details["observed_count"] == 6
+    assert ev.details["missing_timestamp_count"] == 0
+
+    caveat = next(
+        c for c in metric.caveats if "takes one distinct value per repeated date_time" in c
+    )
+    assert "may either double-count" in caveat
+    assert "confirm the intended observation grain" in caveat
+    assert "already double-counts" not in caveat.lower()
+
+    payload = ctx.to_dict()
+    metric_dict = next(m for m in payload["metrics"] if m["name"] == "total_traffic_volume")
+    assert metric_dict["sql"] == "SUM(traffic_volume)"
+    assert caveat in metric_dict["caveats"]
+    assert caveat in json.loads(ctx.to_json())["metrics"][0]["caveats"]
+    assert caveat in ctx.to_markdown()
+
+    compact = ctx.to_context(max_chars=8000)
+    assert f"SUM(traffic_volume) · Caveat: {caveat}" in compact
+
+    # Even under tighter max_chars budgets, SUM guidance/SQL must never be emitted
+    # without its temporal-ambiguity qualification.
+    for budget in (350, 500, 700, 1000):
+        bounded = ctx.to_context(max_chars=budget)
+        if "SUM(traffic_volume)" in bounded:
+            assert "takes one distinct value per repeated date_time" in bounded
+        if "traffic_volume: Aggregations: SUM" in bounded:
+            assert "equal values per repeated date_time—confirm grain" in bounded
+
+
+def test_regional_sales_panel_counterexample_preserves_sum_and_ratio_with_caveat():
+    panel = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "region": ["east", "west", "east", "west", "east", "west"],
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    panel_ctx = inspect(panel)
+    total_sales = _metric(panel_ctx, "total_sales")
+    assert total_sales.sql == "SUM(sales)"
+    assert total_sales.columns == ("sales",)
+    assert _eval_sql(panel, total_sales.sql) == 1200.0
+    assert any(
+        "takes one distinct value per repeated date_time" in c for c in total_sales.caveats
+    )
+
+    with_qty = panel.assign(quantity=[10, 20, 15, 25, 30, 10])
+    qty_ctx = inspect(with_qty)
+    sales_total = _metric(qty_ctx, "total_sales")
+    qty_total = _metric(qty_ctx, "total_quantity")
+    sales_per_unit = _metric(qty_ctx, "sales_per_unit")
+
+    assert sales_total.sql == "SUM(sales)"
+    assert qty_total.sql == "SUM(quantity)"
+    assert sales_per_unit.sql == "SUM(sales) / NULLIF(SUM(quantity), 0)"
+    assert abs(_eval_sql(with_qty, sales_per_unit.sql) - (1200.0 / 110.0)) < 1e-9
+    assert not any("takes one distinct value per repeated" in c for c in qty_total.caveats)
+    assert any("takes one distinct value per repeated date_time" in c for c in sales_per_unit.caveats)
+
+
+def test_conflicting_measure_values_per_timestamp_distinguish_full_vs_partial_ambiguity():
+    all_conflicting = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "region": ["east", "west", "east", "west", "east", "west"],
+            "sales": [100.0, 150.0, 200.0, 250.0, 300.0, 350.0],
+        }
+    )
+    all_conflict_metric = _metric(inspect(all_conflicting), "total_sales")
+    assert all_conflict_metric.sql == "SUM(sales)"
+    assert not any(
+        ev.code in {"measure_constant_per_temporal", "measure_partially_constant_per_temporal"}
+        for ev in all_conflict_metric.evidence
+    )
+    assert not any("confirm the intended observation grain" in c for c in all_conflict_metric.caveats)
+
+    # Coincidental low-share constancy (e.g. 2 of 3 = 66.7%, or realistic 730-day regional panels)
+    # must NOT spam temporal ambiguity caveats.
+    low_share_partial = all_conflicting.assign(sales=[100.0, 150.0, 200.0, 200.0, 300.0, 300.0])
+    low_share_metric = _metric(inspect(low_share_partial), "total_sales")
+    assert low_share_metric.sql == "SUM(sales)"
+    assert not any("confirm the intended observation grain" in c for c in low_share_metric.caveats)
+
+    rng = pd.Series(range(730)).sample(frac=1.0, random_state=7).reset_index(drop=True)
+    days = pd.date_range("2024-01-01", periods=730, freq="D").repeat(2)
+    panel_discrete = pd.DataFrame(
+        {
+            "order_date": days,
+            "region": ["east", "west"] * 730,
+            "sales": [
+                round(9.99 * ((i * 17 + (3 if j else 0)) % 60), 2)
+                for i in range(730)
+                for j in range(2)
+            ],
+        }
+    )
+    discrete_ctx = inspect(panel_discrete)
+    discrete_total = _metric(discrete_ctx, "total_sales")
+    assert discrete_total.sql == "SUM(sales)"
+    assert not any("confirm the intended observation grain" in c for c in discrete_total.caveats)
+    assert "confirm grain" not in discrete_ctx.to_context(max_chars=4000)
+
+    panel_zeros = panel_discrete.assign(
+        sales=[
+            0.0 if (i + j) % 2 == 0 or int(rng.iloc[i]) % 3 == 0 else float(10 + (i * 7 + j) % 90)
+            for i in range(730)
+            for j in range(2)
+        ]
+    )
+    zero_total = _metric(inspect(panel_zeros), "total_sales")
+    assert zero_total.sql == "SUM(sales)"
+    assert not any("confirm the intended observation grain" in c for c in zero_total.caveats)
+
+    # Dominant partial constancy (>= 80% of repeated timestamps, e.g. 4 of 5) still surfaces caveats.
+    partial_conflict = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 13:00",
+                ]
+            ),
+            "region": ["east", "west"] * 5,
+            "sales": [100.0, 150.0, 200.0, 200.0, 300.0, 300.0, 400.0, 400.0, 500.0, 500.0],
+        }
+    )
+    partial_ctx = inspect(partial_conflict)
+    partial_metric = _metric(partial_ctx, "total_sales")
+    assert partial_metric.sql == "SUM(sales)"
+    assert _eval_sql(partial_conflict, partial_metric.sql) == 3050.0
+    partial_ev = next(
+        ev for ev in partial_metric.evidence if ev.code == "measure_partially_constant_per_temporal"
+    )
+    assert partial_ev.details["constant_timestamp_count"] == 4
+    assert partial_ev.details["conflicting_timestamp_count"] == 1
+    assert partial_ev.details["repeated_timestamp_count"] == 5
+    partial_caveat = next(
+        c for c in partial_metric.caveats if "takes one distinct value across 4 of 5 repeated date_time timestamps" in c
+    )
+    assert "may either double-count" in partial_caveat
+    assert partial_caveat in partial_ctx.to_context(max_chars=8000)
+    bounded = partial_ctx.to_context(max_chars=700)
+    if "SUM(sales)" in bounded:
+        assert "takes one distinct value across 4 of 5 repeated date_time timestamps" in bounded
+    if "sales: Aggregations: SUM" in bounded:
+        assert "equal values on some repeated date_time—confirm grain" in bounded
+
+
+def test_missing_timestamps_and_missing_measures_handle_temporal_grain_conservatively():
+    missing_ts = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    None,
+                    None,
+                ]
+            ),
+            "weather": ["clear", "clouds", "rain", "fog", "mist", "haze"],
+            "traffic_volume": [100.0, 100.0, 200.0, 300.0, 400.0, 500.0],
+        }
+    )
+    ts_ctx = inspect(missing_ts)
+    ts_metric = _metric(ts_ctx, "total_traffic_volume")
+    assert ts_metric.sql == "SUM(traffic_volume)"
+    assert any(
+        "across 4 of 6 observed rows (2 missing date_time)" in c for c in ts_metric.caveats
+    )
+    ts_ev = next(ev for ev in ts_metric.evidence if ev.code == "measure_constant_per_temporal")
+    assert ts_ev.details["missing_timestamp_count"] == 2
+
+    # Missing measure values that still repeat on remaining non-null timestamps trigger caveat.
+    missing_measure_repeating = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                ]
+            ),
+            "weather": ["clear", "clouds", "rain", "fog", "mist", "haze"],
+            "traffic_volume": [100.0, 100.0, 200.0, 300.0, 400.0, None],
+        }
+    )
+    mm_rep_metric = _metric(inspect(missing_measure_repeating), "total_traffic_volume")
+    assert mm_rep_metric.sql == "SUM(traffic_volume)"
+    assert any(
+        "takes one distinct value per repeated date_time" in c for c in mm_rep_metric.caveats
+    )
+
+    # When repeated timestamps only occur where the measure is NULL, no caveat is emitted.
+    missing_measure_unique = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                ]
+            ),
+            "weather": ["clear", "clouds", "rain", "fog", "mist", "haze"],
+            "traffic_volume": [100.0, None, 200.0, 300.0, 400.0, 500.0],
+        }
+    )
+    mm_uniq_metric = _metric(inspect(missing_measure_unique), "total_traffic_volume")
+    assert mm_uniq_metric.sql == "SUM(traffic_volume)"
+    assert not any("takes one distinct value per repeated" in c for c in mm_uniq_metric.caveats)
+
+
+def test_multiple_temporal_columns_and_multiple_measures():
+    frame = pd.DataFrame(
+        {
+            "event_date": pd.to_datetime(
+                [
+                    "2026-01-01",
+                    "2026-01-01",
+                    "2026-01-02",
+                    "2026-01-02",
+                    "2026-01-03",
+                    "2026-01-03",
+                    "2026-01-04",
+                    "2026-01-04",
+                ]
+            ),
+            "event_hour": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-02 09:00",
+                    "2026-01-02 09:00",
+                    "2026-01-03 09:00",
+                    "2026-01-03 10:00",
+                    "2026-01-04 09:00",
+                    "2026-01-04 09:00",
+                ]
+            ),
+            "weather": ["a", "b", "c", "d", "e", "f", "g", "h"],
+            "hourly_amount": [10.0, 20.0, 30.0, 30.0, 40.0, 50.0, 60.0, 60.0],
+            "daily_amount": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 400.0, 400.0],
+            "row_units": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        }
+    )
+    ctx = inspect(frame)
+    hourly_m = _metric(ctx, "total_hourly_amount")
+    daily_m = _metric(ctx, "total_daily_amount")
+    row_m = _metric(ctx, "total_row_units")
+
+    assert hourly_m.sql == "SUM(hourly_amount)"
+    assert any(
+        "takes one distinct value per repeated event_hour" in c for c in hourly_m.caveats
+    )
+    assert daily_m.sql == "SUM(daily_amount)"
+    assert any(
+        "takes one distinct value per repeated event_date across observed rows; "
+        "also repeated with equal values on event_hour (observed rows)" in c
+        for c in daily_m.caveats
+    )
+    assert row_m.sql == "SUM(row_units)"
+    assert not any("confirm the intended observation grain" in c for c in row_m.caveats)
+
+    # Secondary temporal columns retain their own accurate coverage when partial timestamps are missing.
+    mismatched_cov = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "z_time": pd.to_datetime(
+                [
+                    "2026-01-02 09:00",
+                    "2026-01-02 09:00",
+                    "2026-01-02 10:00",
+                    "2026-01-02 10:00",
+                    None,
+                    None,
+                ]
+            ),
+            "traffic_volume": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    mm_metric = _metric(inspect(mismatched_cov), "total_traffic_volume")
+    assert any(
+        "takes one distinct value per repeated date_time across observed rows; "
+        "also repeated with equal values on z_time (4/6 observed rows)" in c
+        for c in mm_metric.caveats
+    )
+
+    # Secondary temporal column with BOTH conflicting timestamps and missing rows keeps both counts.
+    sec_conflict_and_missing = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:30",
+                    "2026-01-01 13:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 14:00",
+                    "2026-01-01 14:00",
+                ]
+            ),
+            "z_time": pd.to_datetime(
+                [
+                    "2026-01-02 09:00",
+                    "2026-01-02 09:00",
+                    "2026-01-02 10:00",
+                    "2026-01-02 10:00",
+                    "2026-01-02 11:00",
+                    "2026-01-02 11:00",
+                    "2026-01-02 12:00",
+                    "2026-01-02 12:00",
+                    "2026-01-02 13:00",
+                    "2026-01-02 13:00",
+                    None,
+                    None,
+                ]
+            ),
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 400.0, 450.0, 500.0, 500.0, 600.0, 600.0],
+        }
+    )
+    scm_metric = _metric(inspect(sec_conflict_and_missing), "total_sales")
+    assert any(
+        "also repeated with equal values on z_time (4/5 repeated timestamps, 10/12 observed rows)" in c
+        for c in scm_metric.caveats
+    )
+    scm_ev = next(ev for ev in scm_metric.evidence if ev.code == "measure_constant_per_temporal")
+    assert [d["temporal_column"] for d in scm_ev.details["temporal_column_details"]] == ["date_time", "z_time"]
+    assert scm_ev.details["temporal_column_details"][1]["paired_count"] == 10
+    assert scm_ev.details["temporal_column_details"][1]["observed_count"] == 12
+
+
+def test_bounded_temporal_grain_scans_emit_explicit_unverified_caveats():
+    frame = pd.DataFrame(
+        {
+            "a_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "b_time": pd.to_datetime(
+                [
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 14:00",
+                    "2026-01-01 14:00",
+                ]
+            ),
+            "weather": ["clear", "clouds", "rain", "fog", "mist", "haze"],
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+
+    row_bounded = inspect(frame, options=ProfileOptions(max_exact_rows=5))
+    row_metric = _metric(row_bounded, "total_sales")
+    assert row_metric.sql == "SUM(sales)"
+    assert any(
+        "not checked for repeated timestamp-grain values because the dataset exceeds max_exact_rows"
+        in c
+        for c in row_metric.caveats
+    )
+    assert "max_exact_rows" in row_bounded.to_context(max_chars=8000)
+
+    zero_col_bounded = inspect(frame, options=ProfileOptions(max_relationship_columns=0))
+    zero_metric = _metric(zero_col_bounded, "total_sales")
+    assert any(
+        "not checked for repeated timestamp-grain values because max_relationship_columns is 0" in c
+        for c in zero_metric.caveats
+    )
+
+    # Conflict on first temporal column (a_time), while second repeating temporal column (b_time)
+    # is truncated by max_relationship_columns=1.
+    truncated_frame = frame.assign(sales=[100.0, 150.0, 200.0, 250.0, 300.0, 350.0])
+    col_bounded = inspect(truncated_frame, options=ProfileOptions(max_relationship_columns=1))
+    col_metric = _metric(col_bounded, "total_sales")
+    assert col_metric.sql == "SUM(sales)"
+    assert any(
+        "not checked for repeated timestamp-grain values because max_relationship_columns limited the metric-grain scan"
+        in c
+        for c in col_metric.caveats
+    )
+    assert not any("confirm the intended observation grain" in c for c in col_metric.caveats)
+
+    # When a_time DOES match while b_time is truncated by max_relationship_columns=1, both caveats appear.
+    both_bounded = inspect(frame, options=ProfileOptions(max_relationship_columns=1))
+    both_metric = _metric(both_bounded, "total_sales")
+    assert any("takes one distinct value per repeated a_time" in c for c in both_metric.caveats)
+    assert any(
+        "not checked for repeated timestamp-grain values because max_relationship_columns limited the metric-grain scan"
+        in c
+        for c in both_metric.caveats
+    )
+
+    # Unsupported non-exact repeating temporal column via real inspect(df) with unhashable date subclass.
+    class _UnhashableDate(date):
+        __hash__ = None
+
+    unhashable_df = pd.DataFrame(
+        {
+            "event_date": [
+                _UnhashableDate(2026, 1, 1),
+                _UnhashableDate(2026, 1, 1),
+                _UnhashableDate(2026, 1, 2),
+                _UnhashableDate(2026, 1, 2),
+                _UnhashableDate(2026, 1, 3),
+                _UnhashableDate(2026, 1, 3),
+            ],
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    unhashable_metric = _metric(inspect(unhashable_df), "total_sales")
+    assert unhashable_metric.sql == "SUM(sales)"
+    assert any(
+        "could not be checked for repeated timestamp-grain values across all repeating timestamps"
+        in c
+        for c in unhashable_metric.caveats
+    )
+
+    # Mixed supported + unhashable repeating temporal columns keep both caveats.
+    mixed_temporal_df = unhashable_df.assign(
+        date_time=pd.to_datetime(
+            [
+                "2026-01-01 09:00",
+                "2026-01-01 09:00",
+                "2026-01-01 10:00",
+                "2026-01-01 10:00",
+                "2026-01-01 11:00",
+                "2026-01-01 11:00",
+            ]
+        )
+    )
+    mixed_metric = _metric(inspect(mixed_temporal_df), "total_sales")
+    assert any("takes one distinct value per repeated date_time" in c for c in mixed_metric.caveats)
+    assert any(
+        "could not be checked for repeated timestamp-grain values across all repeating timestamps"
+        in c
+        for c in mixed_metric.caveats
+    )
+
+    # Simultaneous max_relationship_columns truncation and unhashable temporal column emit both caveats.
+    multi_lim_df = mixed_temporal_df.assign(
+        z_time=pd.to_datetime(
+            [
+                "2026-01-02 09:00",
+                "2026-01-02 09:00",
+                "2026-01-02 10:00",
+                "2026-01-02 10:00",
+                "2026-01-02 11:00",
+                "2026-01-02 11:00",
+            ]
+        )
+    )
+    multi_lim_metric = _metric(
+        inspect(multi_lim_df, options=ProfileOptions(max_relationship_columns=1)),
+        "total_sales",
+    )
+    assert any("takes one distinct value per repeated date_time" in c for c in multi_lim_metric.caveats)
+    assert any(
+        "max_relationship_columns limited the metric-grain scan" in c
+        for c in multi_lim_metric.caveats
+    )
+    assert any(
+        "could not be checked for repeated timestamp-grain values across all repeating timestamps"
+        in c
+        for c in multi_lim_metric.caveats
+    )
+
+    # Entity-filtered temporal scan budget bounds entity_masks to max_columns ** 2 total checks.
+    budget_df = pd.DataFrame(
+        {
+            "a_time": pd.to_datetime(
+                ["2026-01-01 09:00", "2026-01-01 09:00", "2026-01-01 10:00", "2026-01-01 10:00", "2026-01-01 11:00", "2026-01-01 11:00"]
+            ),
+            "b_time": pd.to_datetime(
+                ["2026-01-02 09:00", "2026-01-02 09:00", "2026-01-02 10:00", "2026-01-02 10:00", "2026-01-02 11:00", "2026-01-02 11:00"]
+            ),
+            "a_id": ["a1", None, "a2", None, "a3", None],
+            "b_id": ["b1", None, "b2", None, "b3", None],
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+            "units": [10.0, 10.0, 20.0, 20.0, 30.0, 30.0],
+        }
+    )
+    budget_ctx = inspect(budget_df, options=ProfileOptions(max_relationship_columns=2))
+    # 2 temporals * 2 measures = 4 == 2**2 budget -> only a_id fits; b_id hits max_relationship_columns.
+    b_metric = _metric(budget_ctx, "sales_per_b")
+    assert any(
+        "not checked for repeated timestamp-grain values because max_relationship_columns limited the metric-grain scan"
+        in c
+        for c in b_metric.caveats
+    )
+
+
+def test_unambiguous_and_entity_deduplicated_metrics_keep_existing_behavior():
+    # 1. Unique timestamps produce no temporal ambiguity caveat.
+    unique_ts = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 14:00",
+                ]
+            ),
+            "traffic_volume": [100.0, 100.0, 200.0, 300.0, 400.0, 500.0],
+        }
+    )
+    unique_metric = _metric(inspect(unique_ts), "total_traffic_volume")
+    assert unique_metric.sql == "SUM(traffic_volume)"
+    assert not any("takes one distinct value per repeated" in c for c in unique_metric.caveats)
+
+    # 2. Single constant timestamp across rows (distinct_count == 1) emits no temporal caveat.
+    single_ts = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(["2026-01-01 09:00"] * 6),
+            "region": ["r1", "r2", "r3", "r4", "r5", "r6"],
+            "sales": [100.0, 200.0, 300.0, 400.0, 500.0, 600.0],
+        }
+    )
+    single_metric = _metric(inspect(single_ts), "total_sales")
+    assert single_metric.sql == "SUM(sales)"
+    assert not any("takes one distinct value per repeated" in c for c in single_metric.caveats)
+
+    # 3. Verified entity-constant measure keeps entity deduplication SQL without temporal caveat.
+    entity_dedup = pd.DataFrame(
+        {
+            "order_id": [1, 1, 2, 2, 3, 3],
+            "order_date": pd.to_datetime(
+                [
+                    "2026-01-01",
+                    "2026-01-01",
+                    "2026-01-02",
+                    "2026-01-02",
+                    "2026-01-03",
+                    "2026-01-03",
+                ]
+            ),
+            "item": ["a", "b", "c", "d", "e", "f"],
+            "order_amount": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    dedup_ctx = inspect(entity_dedup)
+    dedup_total = _metric(dedup_ctx, "total_order_amount")
+    assert dedup_total.sql.startswith("WITH per_order AS (SELECT order_id, MAX(order_amount)")
+    assert any("deduplicates to order_id grain" in c for c in dedup_total.caveats)
+    assert not any("takes one distinct value per repeated" in c for c in dedup_total.caveats)
+
+    # 4. Entity-by-hour panel where station_id varies within hour preserves SQL and warns conservatively.
+    station_panel = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "station_id": ["s1", "s2", "s1", "s2", "s1", "s2"],
+            "traffic_volume": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    st_ctx = inspect(station_panel)
+    st_total = _metric(st_ctx, "total_traffic_volume")
+    st_avg = _metric(st_ctx, "traffic_volume_per_station")
+    assert st_total.sql == "SUM(traffic_volume)"
+    assert st_avg.sql == "SUM(traffic_volume) / NULLIF(COUNT(DISTINCT station_id), 0)"
+    assert any("takes one distinct value per repeated date_time" in c for c in st_total.caveats)
+    assert any("takes one distinct value per repeated date_time" in c for c in st_avg.caveats)
+
+    # 5. Single valid repeated timestamp (distinct_count == 1 among non-null rows) still triggers caveat.
+    single_valid_repeating = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                ["2026-01-01 09:00", "2026-01-01 09:00", None, None, None, None]
+            ),
+            "traffic_volume": [100.0, 100.0, 200.0, 300.0, 400.0, 500.0],
+        }
+    )
+    svr_metric = _metric(inspect(single_valid_repeating), "total_traffic_volume")
+    assert svr_metric.sql == "SUM(traffic_volume)"
+    assert any(
+        "across 2 of 6 observed rows (4 missing date_time)" in c for c in svr_metric.caveats
+    )
+
+    # 6. Entity-filtered measure_per_entity respects WHERE entity_id IS NOT NULL.
+    missing_entity_repeated_null = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "station_id": ["s1", None, "s2", None, "s3", None],
+            "traffic_volume": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    mer_ctx = inspect(missing_entity_repeated_null)
+    mer_total = _metric(mer_ctx, "total_traffic_volume")
+    mer_avg = _metric(mer_ctx, "traffic_volume_per_station")
+    assert mer_total.sql == "SUM(traffic_volume)"
+    assert "CASE WHEN station_id IS NOT NULL" in mer_avg.sql
+    assert any("takes one distinct value per repeated date_time" in c for c in mer_total.caveats)
+    assert not any("confirm the intended observation grain" in c for c in mer_avg.caveats)
+
+    # Reverse missing-entity case: excluding NULL entity_id removes the sole conflict, so per-entity is fully constant.
+    excluded_conflict_df = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 13:00",
+                ]
+            ),
+            "station_id": ["s1", "s2", "s1", None, "s1", "s2", "s1", "s2", "s1", "s2"],
+            "sales": [100.0, 100.0, 200.0, 250.0, 300.0, 300.0, 400.0, 400.0, 500.0, 500.0],
+        }
+    )
+    ec_ctx = inspect(excluded_conflict_df)
+    ec_total = _metric(ec_ctx, "total_sales")
+    ec_avg = _metric(ec_ctx, "sales_per_station")
+    assert any("across 4 of 5 repeated date_time timestamps" in c for c in ec_total.caveats)
+    assert "CASE WHEN station_id IS NOT NULL" in ec_avg.sql
+    assert any("takes one distinct value per repeated date_time across observed rows" in c for c in ec_avg.caveats)
+
+    # Filtered entity temporal_distinct_count excludes all-NULL-entity hours.
+    all_null_hour_df = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:00",
+                ]
+            ),
+            "station_id": ["s1", "s2", "s1", "s2", "s1", "s2", None, None],
+            "traffic_volume": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 400.0, 400.0],
+        }
+    )
+    anh_ctx = inspect(all_null_hour_df)
+    anh_avg = _metric(anh_ctx, "traffic_volume_per_station")
+    anh_ev = next(ev for ev in anh_avg.evidence if ev.code == "measure_constant_per_temporal")
+    assert anh_ev.details["temporal_distinct_count"] == 3
+    assert anh_ev.details["paired_count"] == 6
+    assert anh_ev.details["observed_count"] == 6
+
+
+def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal_accuracy():
+    # 1. Nullable Int64 / UInt64 with pd.NA must not coerce >2**53 integers to float64 and erase conflicts.
+    large_int_df = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "big_signed": pd.Series(
+                [2**53, 2**53 + 1, 100, 101, 200, pd.NA], dtype="Int64"
+            ),
+            "big_unsigned": pd.Series(
+                [2**53, 2**53 + 1, 100, 101, 200, pd.NA], dtype="UInt64"
+            ),
+        }
+    )
+    large_ctx = inspect(large_int_df)
+    for m_name in ("total_big_signed", "total_big_unsigned"):
+        m = _metric(large_ctx, m_name)
+        assert m.sql.startswith("SUM(")
+        assert not any("confirm the intended observation grain" in c for c in m.caveats)
+
+    # 2. Wide table (>20 metrics): columns excluded by _MAX_METRICS still keep SUM temporal guidance.
+    wide_data: dict[str, object] = {
+        "date_time": pd.to_datetime(
+            [f"2026-01-01 {h:02d}:00" for h in range(10) for _ in range(2)]
+        ),
+    }
+    vals = [float((h + 1) * 100) for h in range(10) for _ in range(2)]
+    for i in range(24):
+        wide_data[f"sales_amount_{i:02d}"] = vals
+    wide_ctx = inspect(pd.DataFrame(wide_data))
+    metric_cols = {m.columns[0] for m in wide_ctx.metrics if m.kind == "measure_total"}
+    assert "sales_amount_23" not in metric_cols
+
+    bounded = wide_ctx.to_context(max_chars=5000)
+    for line in bounded.splitlines():
+        if "sales_amount_" in line and "Aggregations: SUM" in line:
+            assert "equal values per repeated date_time—confirm grain" in line
+    md = wide_ctx.to_markdown()
+    assert "sales_amount_23" in md
+    assert "equal values per repeated date_time—confirm grain" in md
+    tail_col = next(c for c in wide_ctx.to_dict()["columns"] if c["name"] == "sales_amount_23")
+    sum_rec = next(r for r in tail_col["recommendations"] if r["operation"] == "SUM")
+    assert any(ev["code"] == "measure_constant_per_temporal" for ev in sum_rec["evidence"])
+
+    # 3. Partially entity-covered measure omitted from total metrics still retains temporal SUM guidance.
+    partial_ent_df = pd.DataFrame(
+        {
+            "order_id": [1, 1, 2, 2, None, None],
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01 09:00",
+                    "2026-01-01 09:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 10:00",
+                    "2026-01-01 11:00",
+                    "2026-01-01 11:00",
+                ]
+            ),
+            "sales_amount": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    pe_ctx = inspect(partial_ent_df)
+    assert all(m.name != "total_sales_amount" for m in pe_ctx.metrics)
+    assert "equal values per repeated date_time—confirm grain" in pe_ctx.to_markdown()
+    assert "equal values per repeated date_time—confirm grain" in pe_ctx.to_context(max_chars=5000)
+
+    # 4. Wide table (>20 metrics) preserves secondary temporal conflict+missing and distinct skip reasons.
+    class _UnhashableDate(date):
+        __hash__ = None
+
+    sec_wide: dict[str, object] = {
+        "a_time": pd.to_datetime(
+            [
+                "2026-01-01 09:00",
+                "2026-01-01 09:00",
+                "2026-01-01 10:00",
+                "2026-01-01 10:00",
+                "2026-01-01 11:00",
+                "2026-01-01 11:00",
+                "2026-01-01 12:00",
+                "2026-01-01 12:30",
+                "2026-01-01 13:00",
+                "2026-01-01 13:00",
+                "2026-01-01 14:00",
+                "2026-01-01 14:00",
+            ]
+        ),
+        "b_time": pd.to_datetime(
+            [
+                "2026-01-02 09:00",
+                "2026-01-02 09:00",
+                "2026-01-02 10:00",
+                "2026-01-02 10:00",
+                "2026-01-02 11:00",
+                "2026-01-02 11:00",
+                "2026-01-02 12:00",
+                "2026-01-02 12:00",
+                "2026-01-02 13:00",
+                "2026-01-02 13:00",
+                None,
+                None,
+            ]
+        ),
+    }
+    sec_vals = [100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 400.0, 450.0, 500.0, 500.0, 600.0, 600.0]
+    for i in range(25):
+        sec_wide[f"sales_amount_{i:02d}"] = sec_vals
+    sec_wide_ctx = inspect(pd.DataFrame(sec_wide))
+    assert all(m.columns != ("sales_amount_24",) for m in sec_wide_ctx.metrics if m.kind == "measure_total")
+    sec_md = sec_wide_ctx.to_markdown()
+    assert "also b_time (4/5 repeated, 10/12 rows)" in sec_md
+    sec_compact = sec_wide_ctx.to_context(max_chars=12000)
+    assert "also b_time (4/5 repeated, 10/12 rows)" in sec_compact
+    col24_dict = next(c for c in sec_wide_ctx.to_dict()["columns"] if c["name"] == "sales_amount_24")
+    rec24_sum = next(r for r in col24_dict["recommendations"] if r["operation"] == "SUM")
+    assert any("b_time (4/5 repeated timestamps, 10/12 observed rows)" in ev["statement"] for ev in rec24_sum["evidence"])
+
+    # Simultaneous global skip + unhashable repeating temporal column keeps both unchecked reasons.
+    global_plus_unhashable = pd.DataFrame(
+        {
+            "event_date": [
+                _UnhashableDate(2026, 1, 1),
+                _UnhashableDate(2026, 1, 1),
+                _UnhashableDate(2026, 1, 2),
+                _UnhashableDate(2026, 1, 2),
+                _UnhashableDate(2026, 1, 3),
+                _UnhashableDate(2026, 1, 3),
+            ],
+            "station_id": ["s1", None, "s2", None, "s3", None],
+            "sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    for opt, label_substr in (
+        (ProfileOptions(max_exact_rows=4), "exceeds max_exact_rows"),
+        (ProfileOptions(max_relationship_columns=0), "max_relationship_columns is 0"),
+    ):
+        g_ctx = inspect(global_plus_unhashable, options=opt)
+        for m_name in ("total_sales", "sales_per_station"):
+            gm = _metric(g_ctx, m_name)
+            assert any(label_substr in c for c in gm.caveats)
+            assert any("due to unsupported timestamp values" in c for c in gm.caveats)
+        g_md = g_ctx.to_markdown()
+        assert "repeated timestamps unchecked (unsupported)—verify grain" in g_md
+        g_sales_col = next(c for c in g_ctx.to_dict()["columns"] if c["name"] == "sales")
+        g_sum_rec = next(r for r in g_sales_col["recommendations"] if r["operation"] == "SUM")
+        assert any("due to unsupported timestamp values" in ev["statement"] for ev in g_sum_rec["evidence"])
