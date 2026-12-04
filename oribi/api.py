@@ -1,7 +1,8 @@
 """Public inspection API and pipeline orchestration."""
 
+from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import cast
 
@@ -23,7 +24,7 @@ from .profiling.relationships import (
 from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
 from .reasoning.metrics import infer_metrics, is_additive_measure
-from .reasoning.rules import dataset_warnings, reason_column
+from .reasoning.rules import dataset_warnings, qualify_repeated_measure_aggregations, reason_column
 from .reasoning.semantic import column_name_words, has_explicit_identifier_name, infer_semantic
 from .reasoning.summaries import summary_recommendations
 
@@ -325,6 +326,19 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         entities_without_measure=grain_facts.entities_without_measure,
         has_unsupported_repeating_id=has_unsupported_repeating_id,
     )
+    entities_by_measure: dict[str, list[str]] = defaultdict(list)
+    for entity, measure in sorted(grain_facts.entity_constant_measures):
+        entities_by_measure[measure].append(entity)
+    # The metric planner already uses these facts when choosing grain-aware SQL.
+    # Apply the same evidence to the public guidance for aggregating raw rows.
+    repeated_measures = entities_by_measure.keys() | grain_facts.partially_covered_measures
+    columns = [
+        replace(column, recommendations=qualify_repeated_measure_aggregations(
+            column.recommendations, tuple(entities_by_measure.get(column.name, ())),
+        ))
+        if column.name in repeated_measures else column
+        for column in columns
+    ]
     return DatasetContext(
         profile=DatasetProfile(
             nrows, ncols, duplicates, duplicate_rate, _profile_index(df),

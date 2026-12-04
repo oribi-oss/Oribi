@@ -202,6 +202,29 @@ def reason_column(
     return tuple(recommendations), tuple(warnings)
 
 
+def qualify_repeated_measure_aggregations(
+    recommendations: tuple[Recommendation, ...], entity_columns: tuple[str, ...],
+) -> tuple[Recommendation, ...]:
+    """Qualify row-level aggregations using observed entity-grain repetition."""
+    if entity_columns:
+        entities = ", ".join(entity_columns)
+        finding = f"Measure values are constant within each observed entity and repeat across rows, using {entities} as identifiers."
+        sum_guidance = "Avoid summing raw rows. Confirm the entity grain and total one observation per entity."
+    else:
+        finding = "Measure values repeat within observed entities, with missing entity identifiers for some values."
+        sum_guidance = "Avoid summing raw rows. Resolve the missing entity identifiers and confirm the grain before totaling."
+    evidence = Evidence("observed_repeated_measure_grain", finding, {"entity_columns": entity_columns})
+    guidance = {
+        "SUM": f"{finding} {sum_guidance}",
+        "MEAN": "A mean across raw rows can weight entities by their row counts. Confirm the grain before averaging.",
+    }
+    return tuple(
+        Recommendation(rec.operation, "caution", guidance[rec.operation], (*rec.evidence, evidence))
+        if rec.operation in guidance and rec.disposition == "recommended" else rec
+        for rec in recommendations
+    )
+
+
 def dataset_warnings(duplicate_count: int | None, row_count: int) -> tuple[Warning, ...]:
     if duplicate_count:
         return (Warning("duplicate_rows", "medium", "Duplicate rows detected", f"{duplicate_count} fully duplicated rows were observed.", (Evidence("duplicate_count", f"{duplicate_count} duplicate rows across {row_count} total rows", {"duplicate_row_count": duplicate_count, "row_count": row_count}),), "Row counts and entity counts are different measurements; duplicates can inflate aggregations, though repeated rows may be valid depending on data grain.", "Confirm whether repeated rows reflect valid repeated events or redundant data before aggregation."),)
