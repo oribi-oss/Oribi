@@ -85,12 +85,15 @@ def declared_measure_relationships(
 ) -> tuple[RelationshipContext, ...]:
     specs = frame.attrs.get("oribi_measure_pairs")
     rows = len(frame)
-    if not isinstance(specs, (list, tuple)) or not 2 <= rows <= max_rows or max_pairs <= 0:
+    if not isinstance(specs, (list, tuple)) or not 2 <= rows <= max_rows:
+        return ()
+    # Checking only a prefix could miss a conflicting declaration later in the list.
+    if not 0 < len(specs) <= max_pairs:
         return ()
 
     pairs: dict[tuple[str, str, str], _CountPair | None] = {}
     names = set(observations)
-    for spec in specs[:max_pairs]:
+    for spec in specs:
         pair = _parse_pair(spec, names, max_grain_columns)
         if pair is not None:
             key = (pair.kind, pair.numerator, pair.denominator)

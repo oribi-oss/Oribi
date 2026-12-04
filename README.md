@@ -120,7 +120,7 @@ context = inspect(housing)
 - `part_to_whole` reports a directional relationship when the units match, each part is at most its whole, and at least one part is smaller.
 - `count_ratio` requires two additive counts. It produces a ratio of totals, `32 / 11` rooms per household in this example. Zero denominators are valid on rows where both counts are zero. An entirely zero denominator, a positive numerator with a zero denominator, missing counts, or evidence of a coarser measure grain causes Oribi to omit the declared ratio. Generated SQL also guards a zero denominator total with `NULLIF`.
 
-Declarations use the profile's exact row and key-width limits and the remaining relationship budget. Oribi checks at most half of `max_relationship_columns` declarations and requires at least two rows. Ratios attach their units and verified grain as evidence.
+Declarations use the profile's exact row and key-width limits and the remaining relationship budget. Oribi requires at least two rows and skips all declarations if the list exceeds the remaining budget or half of `max_relationship_columns`. This keeps a later conflicting declaration from being ignored. Ratios attach their units and verified grain as evidence.
 
 ## Choose an output format
 

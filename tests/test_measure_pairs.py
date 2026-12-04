@@ -121,6 +121,25 @@ def test_ratio_accepts_composite_grain_and_quotes_source_column_names():
         assert db.execute(f"SELECT {metric.sql} FROM dataset").fetchone()[0] == pytest.approx(14 / 10)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ratio_abstains_on_conflicting_declarations_at_small_budget(reverse):
+    frame = pd.DataFrame({
+        "area_id": [1, 2, 3],
+        "total_rooms": [2., 30., 0.],
+        "households": [1., 10., 0.],
+    })
+    spec = _declaration("count_ratio", "total_rooms", "households", "rooms", "household")
+    options = ProfileOptions(max_relationship_columns=2)
+    frame.attrs["oribi_measure_pairs"] = [spec]
+    assert len(_ratios(inspect(frame, options=options))) == 1
+
+    declarations = [spec, {**spec, "numerator_unit": "beds"}]
+    frame.attrs["oribi_measure_pairs"] = declarations[::-1] if reverse else declarations
+    context = inspect(frame, options=options)
+    assert _ratios(context) == []
+    assert all(relation.kind != "count_ratio" for relation in context.relationships)
+
+
 @pytest.mark.parametrize("reason", [
     "partly_missing", "all_zero", "positive_count_over_zero", "duplicate_key", "null_key",
     "unknown_key", "missing_unit", "incomparable", "fractional", "negative", "infinite",
