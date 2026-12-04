@@ -46,6 +46,7 @@ _DECLARED_ADDITIVITY = {
 
 def _restrict_additivity(
     recommendations: list[Recommendation], declaration: object,
+    *, preserve_rationale: bool,
 ) -> list[Recommendation]:
     if not isinstance(declaration, str) or declaration not in _DECLARED_ADDITIVITY:
         return recommendations
@@ -55,17 +56,16 @@ def _restrict_additivity(
         f"The source declares the measure's additivity as {declaration}.",
         {"additivity": declaration},
     )
-    return [
-        Recommendation(
-            rec.operation,
-            sum_disposition if rec.operation == "SUM" else "caution",
-            sum_reason if rec.operation == "SUM" else mean_reason,
-            (*rec.evidence, source),
-        )
-        if rec.operation in {"SUM", "MEAN"} and rec.disposition in {"caution", "recommended"}
-        else rec
-        for rec in recommendations
-    ]
+    revised = []
+    for rec in recommendations:
+        if rec.operation not in {"SUM", "MEAN"} or rec.disposition not in {"caution", "recommended"}:
+            revised.append(rec)
+            continue
+        disposition, rationale = (sum_disposition, sum_reason) if rec.operation == "SUM" else ("caution", mean_reason)
+        if preserve_rationale:
+            rationale = f"{rec.rationale} {rationale}"
+        revised.append(Recommendation(rec.operation, disposition, rationale, (*rec.evidence, source)))
+    return revised
 
 
 def _is_temperature_reading(words: list[str]) -> bool:
@@ -108,6 +108,7 @@ def reason_column(
         axis_words = words[:-1] if words and words[-1] in _COORDINATE_UNIT_TOKENS else words
         coordinate_axis_hint = bool(axis_words) and axis_words[-1] in _COORDINATE_AXIS_TOKENS
         temperature_hint = _is_temperature_reading(words)
+        has_domain_guidance = True
         if summary_guidance:
             recommendations.extend(summary_guidance)
         elif (
@@ -143,10 +144,13 @@ def reason_column(
             recommendations.append(Recommendation("SUM", "caution", "Balance snapshots should not be summed across time. Summing across entities can be valid at a common as-of time after checking the entity grain.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", "For an average balance over time, check snapshot intervals and use time weighting when intervals are unequal.", evidence))
         else:
+            has_domain_guidance = False
             recommendations.append(Recommendation("SUM", "recommended", "SUM is a reasonable starting point for additive quantities to measure total volume across observations.", semantic.evidence))
             recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", semantic.evidence))
         if not summary_guidance:
-            recommendations = _restrict_additivity(recommendations, declared_additivity)
+            recommendations = _restrict_additivity(
+                recommendations, declared_additivity, preserve_rationale=has_domain_guidance,
+            )
             recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
             recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
             recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
