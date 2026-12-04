@@ -277,6 +277,29 @@ def _sql_sum_numerator(col: ColumnContext) -> str:
 
 
 _FLOAT64_EXACT_INT_LIMIT = 1 << 53
+_SIGNED_INT64_LIMIT = 1 << 63
+
+
+def _integer_sum_may_overflow(
+    col: ColumnContext, determinant: ColumnContext | None, *, row_count: int,
+) -> bool:
+    """Bound each sign separately so cancellation cannot hide a partial overflow."""
+    if _is_float_column(col) or _is_decimal_column(col):
+        return False
+    stats = col.statistics
+    if not isinstance(stats.minimum, Integral) or not isinstance(stats.maximum, Integral):
+        return False
+
+    observed = _observed_count(col, row_count)
+    term_limit = observed if determinant is None else min(observed, determinant.statistics.distinct_count)
+    positive_terms = negative_terms = term_limit
+    if stats.negative_count is not None:
+        negative_terms = min(negative_terms, stats.negative_count)
+        positive_terms = min(positive_terms, observed - stats.negative_count - (stats.zero_count or 0))
+    return (
+        positive_terms * max(int(stats.maximum), 0) >= _SIGNED_INT64_LIMIT
+        or negative_terms * min(int(stats.minimum), 0) < -_SIGNED_INT64_LIMIT
+    )
 
 
 def _bound_as_exact_int(bound: object) -> int | None:
@@ -764,6 +787,12 @@ def _infer_measure_totals(
                     f"{m_col.name} total is conditional: confirm that each row represents a disjoint observation before summing, because observation grain is unknown.",
                 )
             columns = (m_col.name,)
+        if _integer_sum_may_overflow(m_col, det_col, row_count=row_count):
+            caveats = _merge_caveats(
+                caveats,
+                f"{m_col.name} may exceed a signed 64-bit integer accumulator during SUM. "
+                "Use a wider exact numeric accumulator if your SQL engine supports one.",
+            )
         priority_tier = 1 if named_measure else 2
         results.append(
             (
@@ -1221,6 +1250,10 @@ def _build_measure_ratio(
     den_det = _pick_measure_determinant(
         denominator, constant_measures, col_by_name, grain_cols=grain_cols
     )
+    if _integer_sum_may_overflow(numerator, num_det, row_count=row_count) or _integer_sum_may_overflow(
+        denominator, den_det, row_count=row_count,
+    ):
+        return None
     num_sql = _sql_col(numerator.name)
     den_sql = _sql_col(denominator.name)
     if num_det is None and den_det is None:
