@@ -60,6 +60,19 @@ class AnalysisSession:
         self.frame = frame
         self.options = options
         self.observations: dict[Any, ColumnObservation] = {}
+        self._unique_partitions: dict[tuple[str, ...], bool] = {}
+
+    def has_unique_partition(self, columns: tuple[str, ...]) -> bool:
+        """Check that every declared key is complete and occurs once."""
+        key = tuple(sorted(columns))
+        if key not in self._unique_partitions:
+            try:
+                values = self.frame[list(key)]
+                unique = not values.isna().any().any() and not values.duplicated().any()
+            except (TypeError, ValueError, NotImplementedError, AttributeError):
+                unique = False
+            self._unique_partitions[key] = unique
+        return self._unique_partitions[key]
 
     def observe(self, name: Any) -> ColumnObservation:
         if name in self.observations:

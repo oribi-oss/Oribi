@@ -237,7 +237,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         recommendations, warnings = reason_column(
             name, obs.logical_type, semantics[name], stats[name], nrows,
             summary_guidance=summary_recommendations(
-                semantics[name], summary_specs.get(name, {}), obs, observations,
+                semantics[name], summary_specs.get(name, {}), obs, session,
             ),
             non_finite_count=profiles[name][2],
             declared_additivity=additivity.get(name),
@@ -294,8 +294,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     if "oribi_measure_pairs" in df.attrs:
         repeated_measures = {measure for _, measure in grain_facts.entity_constant_measures}
         relationships += declared_measure_relationships(
-            df,
-            observations,
+            session,
             additive_names={
                 column.name for column in metric_columns
                 if is_additive_measure(column)
