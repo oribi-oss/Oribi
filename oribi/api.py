@@ -116,6 +116,8 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     qualify aggregation guidance for numeric group summaries.
     Source declarations in ``df.attrs["oribi_measure_pairs"]`` can support
     validated relationships and ratios over disjoint count observations.
+    ``df.attrs["oribi_measure_additivity"]`` can restrict aggregation for
+    named measure columns when their source supplies additional context.
     """
     if options is None:
         options = ProfileOptions()
@@ -147,6 +149,9 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     if not isinstance(metadata, Mapping):
         metadata = {}
     summary_specs = {name: spec for name, spec in metadata.items() if isinstance(spec, Mapping)}
+    additivity = df.attrs.get("oribi_measure_additivity", {})
+    if not isinstance(additivity, Mapping):
+        additivity = {}
     semantics = {
         name: infer_semantic(
             name,
@@ -235,6 +240,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
                 semantics[name], summary_specs.get(name, {}), obs, observations,
             ),
             non_finite_count=profiles[name][2],
+            declared_additivity=additivity.get(name),
         )
         if obs.logical_type == "temporal":
             warnings += temporal_gap_warnings(

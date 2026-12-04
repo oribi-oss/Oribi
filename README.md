@@ -65,6 +65,21 @@ Columns named as geographic coordinates (`latitude`, `longitude`, `lat`, `lon`, 
 
 Columns whose names end in `temperature`, optionally followed by a unit (for example `air_temperature`, `temperature_f`, or `Temperature(°C)`), receive no additive total and no negative-value caution, because summed readings are not a meaningful temperature and readings below zero are expected. Mean, median, and range guidance still applies. Abbreviations such as `temp` are ambiguous and are not matched. Confirm the meaning, since this is also a name-based hint.
 
+### Declare limits on measure additivity
+
+When a source documents what each value represents, set `frame.attrs["oribi_measure_additivity"]` before calling `inspect()`. For example:
+
+```python
+frame.attrs["oribi_measure_additivity"] = {
+    "meter_reading": "cumulative",
+    "available_stock": "snapshot",
+    "reported_index": "non_additive",
+    "unmapped_measure": "unknown",
+}
+```
+
+Oribi withholds inferred totals from these measures. Cumulative readings already include earlier activity, so check intervals and resets before calculating changes. Snapshots can be summed across distinct entities at a common as-of time after checking their grain. For `unknown`, confirm the measure's meaning and valid aggregation dimensions before using SUM or MEAN. Declarations qualify aggregation guidance without changing the column role. Existing SUM prohibitions and validated group-summary guidance still apply.
+
 ### When each row already summarizes a group
 
 For numeric columns such as `mean_income`, `housing_median_age`, or `latency_p95`, `inspect()` records the likely statistic in `column.semantic.evidence` and withholds additive totals. The average of district means gives each district equal weight. A median of district medians describes a typical district. Recovering a population median or percentile generally requires the underlying observations or their distributions.

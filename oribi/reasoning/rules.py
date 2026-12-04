@@ -20,6 +20,53 @@ _TEMPERATURE_UNIT_TOKENS = {
     "c", "celsius", "deg", "degree", "degrees", "f", "fahrenheit", "k", "kelvin",
 }
 
+_DECLARED_ADDITIVITY = {
+    "non_additive": (
+        "not_applicable",
+        "The source declares this measure non-additive.",
+        "Check whether a mean is meaningful for this non-additive measure and which weights it needs.",
+    ),
+    "snapshot": (
+        "caution",
+        "SUM snapshots only across distinct entities at a common as-of time and after checking the grain.",
+        "A mean of snapshots depends on the sampling intervals and the population.",
+    ),
+    "cumulative": (
+        "not_applicable",
+        "Successive cumulative readings include earlier activity.",
+        "For cumulative readings, check intervals and resets before computing changes.",
+    ),
+    "unknown": (
+        "caution",
+        "Confirm which dimensions support SUM before aggregating this measure.",
+        "Confirm the measure's meaning and weighting before averaging.",
+    ),
+}
+
+
+def _restrict_additivity(
+    recommendations: list[Recommendation], declaration: object,
+) -> list[Recommendation]:
+    if not isinstance(declaration, str) or declaration not in _DECLARED_ADDITIVITY:
+        return recommendations
+    sum_disposition, sum_reason, mean_reason = _DECLARED_ADDITIVITY[declaration]
+    source = Evidence(
+        "declared_measure_additivity",
+        f"The source declares the measure's additivity as {declaration}.",
+        {"additivity": declaration},
+    )
+    return [
+        Recommendation(
+            rec.operation,
+            sum_disposition if rec.operation == "SUM" else "caution",
+            sum_reason if rec.operation == "SUM" else mean_reason,
+            (*rec.evidence, source),
+        )
+        if rec.operation in {"SUM", "MEAN"} and rec.disposition in {"caution", "recommended"}
+        else rec
+        for rec in recommendations
+    ]
+
 
 def _is_temperature_reading(words: list[str]) -> bool:
     """Match names ending in "temperature", optionally followed by its unit."""
@@ -32,6 +79,7 @@ def _is_temperature_reading(words: list[str]) -> bool:
 def reason_column(
     name: str, logical_type: str, semantic: SemanticContext, stats: StatisticsContext, row_count: int,
     *, summary_guidance: tuple[Recommendation, ...] = (), non_finite_count: int = 0,
+    declared_additivity: object = None,
 ) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
     """Build guidance with name-based qualifications for derived measures and balance snapshots."""
     recommendations: list[Recommendation] = []
@@ -98,6 +146,7 @@ def reason_column(
             recommendations.append(Recommendation("SUM", "recommended", "SUM is a reasonable starting point for additive quantities to measure total volume across observations.", semantic.evidence))
             recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", semantic.evidence))
         if not summary_guidance:
+            recommendations = _restrict_additivity(recommendations, declared_additivity)
             recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
             recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
             recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
