@@ -18,6 +18,8 @@ _TEMPERATURE_TOKENS = {"temperature", "temperatures"}
 _TEMPERATURE_UNIT_TOKENS = {
     "c", "celsius", "deg", "degree", "degrees", "f", "fahrenheit", "k", "kelvin",
 }
+# Degree units may follow a coordinate axis name (e.g. "latitude_degrees").
+_COORDINATE_DEGREE_TOKENS = {"deg", "degree", "degrees"}
 
 
 def _is_temperature_reading(words: list[str]) -> bool:
@@ -26,6 +28,14 @@ def _is_temperature_reading(words: list[str]) -> bool:
     while end and words[end - 1] in _TEMPERATURE_UNIT_TOKENS:
         end -= 1
     return end > 0 and words[end - 1] in _TEMPERATURE_TOKENS
+
+
+def _is_coordinate_axis(words: list[str]) -> bool:
+    """Match coordinate axis names, optionally followed by a degree unit."""
+    end = len(words)
+    if end and words[end - 1] in _COORDINATE_DEGREE_TOKENS:
+        end -= 1
+    return end > 0 and words[end - 1] in _COORDINATE_AXIS_TOKENS
 
 
 def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats: StatisticsContext, row_count: int) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
@@ -53,7 +63,7 @@ def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats
         words = column_name_words(name)
         pairs = tuple(zip(words, words[1:], strict=False))
         power_factor_hint = ("power", "factor") in pairs
-        coordinate_axis_hint = bool(words) and words[-1] in _COORDINATE_AXIS_TOKENS
+        coordinate_axis_hint = _is_coordinate_axis(words)
         temperature_hint = _is_temperature_reading(words)
         if (
             power_factor_hint
