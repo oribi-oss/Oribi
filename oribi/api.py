@@ -23,7 +23,7 @@ from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
 from .reasoning.metrics import infer_metrics
 from .reasoning.rules import dataset_warnings, reason_column
-from .reasoning.semantic import infer_semantic
+from .reasoning.semantic import column_name_words, has_explicit_identifier_name, infer_semantic
 from .reasoning.summaries import summary_recommendations
 
 
@@ -177,8 +177,15 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         exact_distinct=exact_distinct,
         named_identifiers={
             name for name in key_names
-            if exact_distinct[name] and structural_roles.get(name) == "identifier"
-            and any(evidence.code == "name_identifier_hint" for evidence in semantics[name].evidence)
+            if exact_distinct[name] and name in structural_roles
+            and structural_roles[name] not in {"measure", "temporal"}
+            and (
+                has_explicit_identifier_name(column_name_words(name))
+                or (
+                    structural_roles[name] == "identifier"
+                    and any(evidence.code == "name_identifier_hint" for evidence in semantics[name].evidence)
+                )
+            )
         },
     )
     cardinalities = {

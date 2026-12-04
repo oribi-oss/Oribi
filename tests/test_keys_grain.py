@@ -38,6 +38,35 @@ def test_incidental_unique_field_does_not_hide_named_key_violations():
     assert "shipment_id is a key candidate" in context.to_markdown()
 
 
+def test_sparse_explicit_identifier_keeps_unverified_diagnostics():
+    frame = pd.DataFrame({
+        "shipment_id": pd.Series([11, 11, None, None], dtype="Int64"),
+        "sequence": range(101, 105),
+    })
+    context = inspect(frame)
+    assert context.get_column("shipment_id").semantic.role == "dimension"
+    assert context.grain.columns == ("sequence",)
+    evidence, = [item.details for item in context.grain.evidence if item.code == "unverified_named_key"]
+    assert evidence["columns"] == ("shipment_id",)
+    assert evidence["duplicate_count"] == 1
+    assert evidence["missing_count"] == 2
+    assert evidence["verified_unique"] is False
+
+
+def test_repeated_entity_label_keeps_verified_event_grain():
+    frame = pd.DataFrame({
+        "warehouse_id": ["west"] * 4,
+        "event_id": ["e1", "e2", "e3", "e4"],
+        "amount": [1.5, 2.5, 5.5, 9.5],
+    })
+    context = inspect(frame)
+    assert context.grain.columns == ("event_id",)
+    evidence, = [item.details for item in context.grain.evidence if item.code == "unverified_named_key"]
+    assert evidence["columns"] == ("warehouse_id",)
+    assert evidence["duplicate_count"] == 3
+    assert context.warnings == ()
+
+
 @pytest.mark.parametrize("event_axis", [
     ["dock", "yard", "dock", "yard"],
     pd.date_range("2025-01-01", periods=2).repeat(2),

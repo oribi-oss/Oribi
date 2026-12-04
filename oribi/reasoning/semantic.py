@@ -43,6 +43,10 @@ def column_name_words(name: str) -> list[str]:
     return _NAME_WORD.findall(normalized)
 
 
+def has_explicit_identifier_name(words: list[str]) -> bool:
+    return "id" in words or (len(words) >= 2 and words[-1] == "key")
+
+
 def _named_summary_statistic(subject: list[str], quantitative_values: bool) -> str | None:
     if len(subject) < 2 or (_SUMMARY_SUBJECTS.isdisjoint(subject) and not quantitative_values):
         return None
@@ -99,7 +103,7 @@ def infer_semantic(
     )
     words = [] if strong_temporal else column_name_words(name)
     tokens = set(words)
-    explicit_identifier_name = "id" in tokens or (len(words) >= 2 and words[-1] == "key")
+    explicit_identifier_name = has_explicit_identifier_name(words)
     code_name = len(words) >= 2 and words[-1] == "code"
     soft_identifier_name = len(words) >= 2 and words[-1] in _SOFT_IDENTIFIER_SUFFIX_TOKENS
     # Label a measure by its subject, before any grouping qualifier such as

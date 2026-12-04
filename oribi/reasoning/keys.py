@@ -307,15 +307,16 @@ def _with_key_violations(
     """Distinguish repeatable entity labels from verified observation keys."""
     evidence = []
     plausible = False
+    supported_identifiers = {name for name in named_identifiers if roles.get(name) == "identifier"}
     for name in sorted(named_identifiers):
         column = stats[name]
-        if not 1 < column.distinct_count < row_count:
+        if not 0 < column.distinct_count < row_count:
             continue
         duplicates = row_count - column.missing_count - column.distinct_count
         evidence.append(Evidence(
             "unverified_named_key",
             f"{name} is a key candidate with {duplicates} duplicate and "
-            f"{column.missing_count} missing observations",
+            f"{column.missing_count} missing key values",
             {
                 "columns": (name,),
                 "duplicate_count": duplicates,
@@ -323,17 +324,17 @@ def _with_key_violations(
                 "verified_unique": False,
             },
         ))
-        plausible |= column.distinct_count > duplicates + column.missing_count
+        plausible |= name in supported_identifiers and column.distinct_count > duplicates + column.missing_count
 
     if not evidence:
         return grain
     if allow_reselect and len(grain.columns) == 1:
         chosen = grain.columns[0]
-        if chosen not in named_identifiers and roles.get(chosen) != "temporal":
+        if chosen not in supported_identifiers and roles.get(chosen) != "temporal":
             supported_pairs = tuple(
                 candidate for candidate in candidates
                 if candidate.kind == "composite" and candidate.verified_unique
-                and named_identifiers.intersection(candidate.columns)
+                and supported_identifiers.intersection(candidate.columns)
                 and all(stats[name].distinct_count < row_count for name in candidate.columns)
             )
             if supported_pairs:
