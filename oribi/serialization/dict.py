@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime
@@ -26,18 +27,63 @@ def _circular_reference_error(path: str) -> _CircularReferenceError:
     )
 
 
+_UNIT_TO_NANOSECONDS = {
+    "Y": None,
+    "M": None,
+    "W": 7 * 24 * 3600 * 10**9,
+    "D": 24 * 3600 * 10**9,
+    "h": 3600 * 10**9,
+    "m": 60 * 10**9,
+    "s": 10**9,
+    "ms": 10**6,
+    "us": 10**3,
+    "μs": 10**3,
+    "ns": 1,
+}
+_UNIT_RE = re.compile(r"^(\d*)([A-Za-zμ]+)$")
+
+
 def _timedelta_iso8601(value: np.timedelta64) -> str | None:
     if np.isnat(value):
         return None
-    nanoseconds = value.astype("timedelta64[ns]").astype("int64")
-    if np.timedelta64(nanoseconds, "ns").astype(value.dtype) != value:
-        # Durations outside the int64 nanosecond range still need a faithful
-        # ISO 8601 representation; pandas handles those without overflow.
-        return pd.Timedelta(value).isoformat()
-    sign = "-" if nanoseconds < 0 else ""
-    seconds, fraction = divmod(abs(nanoseconds), 1_000_000_000)
-    precision = f".{fraction:09d}".rstrip("0") if fraction else ""
-    return f"{sign}PT{seconds}{precision}S"
+    # Scale fixed-unit ticks with Python integers so large durations keep
+    # their full value instead of overflowing the int64 nanosecond range.
+    ticks = None
+    try:
+        ticks = int(value.view(np.int64))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        ticks = None
+    unit = None
+    try:
+        unit = str(value.dtype).split("[", 1)[1].rstrip("]")
+    except (IndexError, AttributeError, ValueError):
+        unit = None
+    factor = None
+    if unit is not None:
+        match = _UNIT_RE.fullmatch(unit)
+        if match is not None:
+            multiplier_text, base = match.groups()
+            multiplier = int(multiplier_text) if multiplier_text else 1
+            base_factor = _UNIT_TO_NANOSECONDS.get(base)
+            if base_factor is not None:
+                factor = multiplier * base_factor
+    if ticks is not None and factor is not None:
+        nanoseconds = ticks * factor
+        sign = "-" if nanoseconds < 0 else ""
+        seconds, fraction = divmod(abs(nanoseconds), 1_000_000_000)
+        precision = f".{fraction:09d}".rstrip("0") if fraction else ""
+        return f"{sign}PT{seconds}{precision}S"
+    # Fall back to pandas for variable or sub-nanosecond units.
+    try:
+        nanoseconds = int(value.astype("timedelta64[ns]").astype("int64"))
+        if np.timedelta64(nanoseconds, "ns").astype(value.dtype) == value:
+            sign = "-" if nanoseconds < 0 else ""
+            seconds, fraction = divmod(abs(nanoseconds), 1_000_000_000)
+            precision = f".{fraction:09d}".rstrip("0") if fraction else ""
+            return f"{sign}PT{seconds}{precision}S"
+    except (OverflowError, ValueError, TypeError):
+        pass
+    return pd.Timedelta(value).isoformat()
 
 
 def _normalize(
