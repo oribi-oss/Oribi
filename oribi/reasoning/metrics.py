@@ -1200,13 +1200,15 @@ def _build_measure_ratio(
     paired_row_count: int | None,
 ) -> _Candidate | None:
     confidence = _pair_measure_confidence(numerator, denominator, row_count)
+    numerator_observed = _observed_count(numerator, row_count)
+    denominator_observed = _observed_count(denominator, row_count)
     evidence_list = [
         Evidence(
             "additive_measure_ratio",
             f"Both {numerator.name} and {denominator.name} are additive measures",
             {
-                "numerator_observed_count": _observed_count(numerator, row_count),
-                "denominator_observed_count": _observed_count(denominator, row_count),
+                "numerator_observed_count": numerator_observed,
+                "denominator_observed_count": denominator_observed,
             },
         )
     ]
@@ -1241,11 +1243,23 @@ def _build_measure_ratio(
             evidence_list.append(Evidence("measure_pair_coverage_unavailable", caveat))
             ratio_caveats.append(caveat)
         else:
+            numerator_only = numerator_observed - paired_row_count
+            denominator_only = denominator_observed - paired_row_count
             evidence_list.append(Evidence(
                 "measure_pair_coverage",
                 f"Both measures are observed together on {paired_row_count} of {row_count} rows",
-                {"paired_row_count": paired_row_count, "row_count": row_count},
+                {
+                    "paired_row_count": paired_row_count,
+                    "row_count": row_count,
+                    "numerator_only_rows": numerator_only,
+                    "denominator_only_rows": denominator_only,
+                },
             ))
+            if numerator_only or denominator_only:
+                ratio_caveats.append(
+                    f"Paired observation coverage for {numerator.name} and {denominator.name} is incomplete. "
+                    "The SUMs use different rows. Confirm that the measures describe the same population."
+                )
         caveats = _merge_caveats(base_caveats, *ratio_caveats)
     elif num_det is not None and den_det is not None and num_det.name == den_det.name:
         alias = _cte_alias("per", num_det.name)

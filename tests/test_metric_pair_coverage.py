@@ -55,6 +55,33 @@ def test_observed_measure_pair_coverage_keeps_aggregate_sql(quantity, paired_cou
     assert inspect(frame.iloc[:, ::-1]).metrics == context.metrics
 
 
+@pytest.mark.parametrize(("revenue", "quantity", "expected_rows", "expected_ratio"), [
+    ([10.0, 20.0, 30.0, 40.0], [2.0, None, None, 8.0], (2, 0), 10.0),
+    ([10.0, 20.0, None, 40.0], [2.0, None, 6.0, 8.0], (1, 1), 70 / 16),
+    ([10.0, None, None, 40.0], [2.0, None, None, 8.0], (0, 0), 5.0),
+])
+def test_ratio_caveat_identifies_rows_with_only_one_measure(revenue, quantity, expected_rows, expected_ratio):
+    frame = pd.DataFrame({"revenue": revenue, "quantity": quantity})
+    result = inspect(frame)
+    ratio = _metric(result, "revenue_per_unit")
+    assert _evaluate(frame, ratio.sql) == expected_ratio
+    evidence = next(e for e in ratio.evidence if e.code == "measure_pair_coverage")
+    assert (evidence.details["numerator_only_rows"], evidence.details["denominator_only_rows"]) == expected_rows
+    caveats = [c for c in ratio.caveats if c.startswith("Paired observation coverage for ")]
+    if not any(expected_rows):
+        assert not caveats
+        return
+    caveat, = caveats
+    assert "SUMs use different rows" in caveat
+    assert caveat in result.to_markdown()
+    assert caveat in result.to_json()
+    for budget in [*range(100, 1601, 100), 8000]:
+        report = result.to_context(max_chars=budget)
+        lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
+        if lines or budget == 8000:
+            assert len(lines) == 1 and caveat in lines[0]
+
+
 @pytest.mark.parametrize("options", [
     ProfileOptions(max_exact_rows=3),
     ProfileOptions(max_relationship_columns=0),
