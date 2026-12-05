@@ -7,7 +7,6 @@ from decimal import Decimal
 from fractions import Fraction
 from heapq import nsmallest
 from itertools import groupby
-from statistics import median
 from sys import float_info
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -240,33 +239,49 @@ def _float_sample_skewness(sample: pd.Series) -> float | None:
     return float(cast(Any, rescaled))
 
 
-def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
-    # Translate and scale before conversion to float64 so small differences
-    # survive a large offset and a wide signed range cannot overflow.
-    exact = [Fraction(value) for value in decimals]
+def _interpolate_quartile(ordered: list[Fraction], quartile: int) -> float:
+    """Interpolate exact values at an integer multiple of one quarter."""
+    index, remainder = divmod((len(ordered) - 1) * quartile, 4)
+    lower = ordered[index]
+    if remainder:
+        lower += (ordered[index + 1] - lower) * remainder / 4
+    return float(lower)
+
+
+def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
+    # Values that round to zero can have arbitrarily negative exponents in an
+    # object column. Keep their exact bounds without building huge denominators.
+    exact = sorted(Fraction(value) if float(value) else Fraction(0) for value in decimals)
     minimum, maximum = min(decimals), max(decimals)
-    origin = Fraction(minimum)
-    scale = max(abs(origin), abs(Fraction(maximum))) or Fraction(1)
-    centered = pd.Series([float((value - origin) / scale) for value in exact], dtype="float64")
-    deviation = _float_sample_deviation(centered) * float(scale) if len(exact) > 1 else None
+    origin = exact[0]
+    # Translate and scale by the exact span so a large offset cannot round
+    # away small differences before float64 dispersion is computed.
+    span = exact[-1] - origin or Fraction(1)
+    centered = pd.Series([float((value - origin) / span) for value in exact], dtype="float64")
+    deviation = None
+    if len(exact) > 1:
+        # The span can exceed float64 even when the deviation is representable.
+        try:
+            deviation = float(Fraction(_float_sample_deviation(centered)) * span)
+        except OverflowError:
+            pass
+    median = _interpolate_quartile(exact, 2)
     values: dict[str, Any] = {
         "minimum": minimum,
         "maximum": maximum,
         "mean": float(sum(exact) / len(exact)),
-        "median": float(median(exact)),
-        "standard_deviation": deviation if deviation is not None and math.isfinite(deviation) else None,
+        "median": median,
+        "standard_deviation": deviation,
     }
     if include_quantiles:
-        # Match the float interpolation used for object-backed decimals.
-        sample = pd.Series([float(value) for value in decimals], dtype="float64")
-        values["quantiles"] = (
-            {str(q): value for q, value in sample.quantile([.25, .5, .75]).items()}
-            if math.isfinite(float(maximum) - float(minimum))
-            else _float_quartiles_without_overflow(sample)
-        )
+        values["quantiles"] = {
+            "0.25": _interpolate_quartile(exact, 1),
+            "0.5": median,
+            "0.75": _interpolate_quartile(exact, 3),
+        }
     if len(exact) >= 3 and centered.nunique() > 1:
         values["skewness"] = _float_sample_skewness(centered)
-    return values, any(value.denominator != 1 for value in exact)
+    return values, any(value != value.to_integral_value() for value in decimals)
 
 
 def profile_column(
@@ -279,13 +294,13 @@ def profile_column(
     values: dict[str, Any] = {}
     has_fractional_values = False
     non_finite_count = 0
-    if obs.is_decimal and isinstance(s.dtype, pd.ArrowDtype) and len(non_null):
-        original: list[Decimal] = list(non_null)
+    if obs.is_decimal and len(non_null):
+        original = [value if isinstance(value, Decimal) else Decimal(int(value)) for value in non_null]
         decimals = [value for value in original if math.isfinite(value)]
         obs.finite_count = len(decimals)
         non_finite_count = len(non_null) - obs.finite_count
         if decimals:
-            values, has_fractional_values = _arrow_decimal_statistics(decimals, include_quantiles)
+            values, has_fractional_values = _decimal_statistics(decimals, include_quantiles)
         values.update(
             zero_count=sum(value == 0 for value in original),
             negative_count=sum(value < 0 for value in original),
