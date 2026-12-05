@@ -71,8 +71,8 @@ def test_decimal_prices_have_numeric_statistics_and_measure_semantics(repeat):
     assert any(e.code == "decimal_values" for e in column.semantic.evidence)
     assert stats.missing_count == 1
     assert stats.distinct_count == 3
-    assert stats.minimum == pytest.approx(1.01)
-    assert stats.maximum == pytest.approx(3.03)
+    assert stats.minimum == Decimal("1.01")
+    assert stats.maximum == Decimal("3.03")
     assert stats.mean == pytest.approx(2.02)
     assert stats.median == pytest.approx(2.02)
     assert stats.quantiles["0.5"] == pytest.approx(2.02)
@@ -130,14 +130,18 @@ def test_repeated_arrow_decimal_amounts_match_object_measures():
     assert arrow_column.statistics.quantiles == object_column.statistics.quantiles
 
 
+@pytest.mark.parametrize("storage", ["object", "arrow"])
 @pytest.mark.parametrize("origin", ["0", "1234567890123456789012345678"])
-def test_arrow_decimal_moments_preserve_fractional_steps(origin):
-    pa = pytest.importorskip("pyarrow")
+def test_decimal_moments_preserve_fractional_steps(origin, storage):
     amounts = [Decimal(f"{origin}.{cents}") for cents in ("01", "02", "03", "04")]
-    dtype = pd.ArrowDtype(pa.decimal128(30, 2))
+    dtype = object if storage == "object" else pd.ArrowDtype(pytest.importorskip("pyarrow").decimal128(30, 2))
     frame = pd.DataFrame({"amount": pd.Series([*amounts, None], dtype=dtype)})
 
-    stats = inspect(frame).get_column("amount").statistics
+    result = inspect(frame)
+    column = result.get_column("amount")
+    stats = column.statistics
+    assert column.semantic.role == "measure"
+    assert any(metric.name == "total_amount" for metric in result.metrics)
 
     assert stats.minimum == amounts[0]
     assert stats.maximum == amounts[-1]
@@ -186,9 +190,20 @@ def test_decimal_numeric_moments_exclude_infinities():
 
     assert column.logical_type == "numeric"
     assert column.statistics.missing_count == 1
-    assert column.statistics.minimum == pytest.approx(1.5)
-    assert column.statistics.maximum == pytest.approx(2.5)
+    assert column.statistics.minimum == Decimal("1.5")
+    assert column.statistics.maximum == Decimal("2.5")
     assert column.statistics.mean == pytest.approx(2.0)
+
+
+def test_object_decimal_values_beyond_float_range_keep_existing_counts():
+    tiny, huge = Decimal("1e-100000000"), Decimal("1e100000000")
+    frame = pd.DataFrame({"amount": pd.Series([tiny, Decimal("1.5"), Decimal("2.5"), huge], dtype=object)})
+    column = inspect(frame).get_column("amount")
+    assert column.statistics.minimum == tiny
+    assert column.statistics.maximum == Decimal("2.5")
+    assert column.statistics.zero_count == 0
+    assert column.statistics.mean == pytest.approx(4 / 3)
+    assert any(w.code == "non_finite_measure_values" for w in column.warnings)
 
 
 def test_mixed_decimal_and_numeric_string_stays_non_numeric():

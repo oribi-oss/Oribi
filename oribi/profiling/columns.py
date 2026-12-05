@@ -240,13 +240,15 @@ def _float_sample_skewness(sample: pd.Series) -> float | None:
     return float(cast(Any, rescaled))
 
 
-def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
+def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
     # Translate and scale before conversion to float64 so small differences
     # survive a large offset and a wide signed range cannot overflow.
-    exact = [Fraction(value) for value in decimals]
+    # Values that round to zero can have arbitrarily negative exponents in an
+    # object column. Keep their exact bounds without building huge denominators.
+    exact = [Fraction(value) if float(value) else Fraction(0) for value in decimals]
     minimum, maximum = min(decimals), max(decimals)
-    origin = Fraction(minimum)
-    scale = max(abs(origin), abs(Fraction(maximum))) or Fraction(1)
+    origin = min(exact)
+    scale = max(abs(origin), abs(max(exact))) or Fraction(1)
     centered = pd.Series([float((value - origin) / scale) for value in exact], dtype="float64")
     deviation = _float_sample_deviation(centered) * float(scale) if len(exact) > 1 else None
     values: dict[str, Any] = {
@@ -257,7 +259,7 @@ def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) 
         "standard_deviation": deviation if deviation is not None and math.isfinite(deviation) else None,
     }
     if include_quantiles:
-        # Match the float interpolation used for object-backed decimals.
+        # Quantiles use the same float interpolation as the other numeric profiles.
         sample = pd.Series([float(value) for value in decimals], dtype="float64")
         values["quantiles"] = (
             {str(q): value for q, value in sample.quantile([.25, .5, .75]).items()}
@@ -266,7 +268,7 @@ def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) 
         )
     if len(exact) >= 3 and centered.nunique() > 1:
         values["skewness"] = _float_sample_skewness(centered)
-    return values, any(value.denominator != 1 for value in exact)
+    return values, any(value != value.to_integral_value() for value in decimals)
 
 
 def profile_column(
@@ -279,13 +281,13 @@ def profile_column(
     values: dict[str, Any] = {}
     has_fractional_values = False
     non_finite_count = 0
-    if obs.is_decimal and isinstance(s.dtype, pd.ArrowDtype) and len(non_null):
-        original: list[Decimal] = list(non_null)
+    if obs.is_decimal and len(non_null):
+        original = [value if isinstance(value, Decimal) else Decimal(int(value)) for value in non_null]
         decimals = [value for value in original if math.isfinite(value)]
         obs.finite_count = len(decimals)
         non_finite_count = len(non_null) - obs.finite_count
         if decimals:
-            values, has_fractional_values = _arrow_decimal_statistics(decimals, include_quantiles)
+            values, has_fractional_values = _decimal_statistics(decimals, include_quantiles)
         values.update(
             zero_count=sum(value == 0 for value in original),
             negative_count=sum(value < 0 for value in original),
