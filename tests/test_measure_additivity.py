@@ -32,6 +32,58 @@ def test_labeled_running_totals_are_corroborated_in_timestamp_order(name):
         assert "running total" in report and "check intervals and resets" in report
 
 
+def _counter_panel():
+    frame = pd.DataFrame({
+        "meter_id": ["a", "b"] * 3,
+        "recorded_at": pd.to_datetime(["2026-05-01"] * 2 + ["2026-05-02"] * 2 + ["2026-05-03"] * 2),
+        "cumulative_revenue": [5.5, 105.5, 8.5, 108.5, 14.5, 114.5],
+        "quantity": [1.0, 2.0, 3.0, 5.0, 7.0, 9.0],
+    }).iloc[[4, 0, 3, 2, 5, 1]]
+    frame.index = [5] * len(frame)
+    return frame
+
+
+def test_running_totals_are_corroborated_per_entity_on_a_verified_time_panel():
+    frame = _counter_panel()
+    result = inspect(frame)
+    assert any(
+        key.verified_unique and set(key.columns) == {"meter_id", "recorded_at"}
+        for key in result.candidate_keys
+    )
+    name = "cumulative_revenue"
+    operations = _ops(result, name)
+    assert operations["SUM"].disposition == operations["MEAN"].disposition == "caution"
+    evidence = operations["SUM"].evidence[-1]
+    assert evidence.code == "observed_running_total"
+    assert evidence.details == {"entity_column": "meter_id", "time_column": "recorded_at"}
+    assert "Successive values within each meter_id" in result.to_context(max_chars=20_000)
+    assert all(name not in metric.columns for metric in result.metrics)
+    assert any(metric.name == "total_quantity" for metric in result.metrics)
+    assert inspect(frame.iloc[::-1]).get_column(name).recommendations == result.get_column(name).recommendations
+
+
+@pytest.mark.parametrize("variation", ["duplicate", "incomplete", "decreasing", "constant", "unlabeled"])
+def test_running_total_panel_requires_verified_grain_and_varying_increase_per_entity(variation):
+    frame = _counter_panel().reset_index(drop=True)
+    name = "cumulative_revenue"
+    if variation == "duplicate":
+        positions = frame.index[frame["meter_id"] == "a"]
+        frame.loc[positions[0], "recorded_at"] = frame.loc[positions[1], "recorded_at"]
+    elif variation == "incomplete":
+        frame = frame.iloc[:-1]
+    elif variation == "decreasing":
+        latest = frame["recorded_at"].max()
+        frame.loc[(frame["meter_id"] == "a") & (frame["recorded_at"] == latest), name] = 7.5
+    elif variation == "constant":
+        frame.loc[frame["meter_id"] == "a", name] = 5.5
+    else:
+        frame = frame.rename(columns={name: "revenue"})
+        name = "revenue"
+    total = _ops(inspect(frame), name)["SUM"]
+    assert total.disposition == "recommended"
+    assert all(e.code != "observed_running_total" for e in total.evidence)
+
+
 @pytest.mark.parametrize("variation", [
     "unlabeled", "no_time", "duplicate_time", "missing_time", "additional_time", "decreasing", "limit", "source",
 ])

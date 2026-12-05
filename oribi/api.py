@@ -104,16 +104,22 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, bool(index.is_unique))
 
 
-def _running_total_time_columns(
-    observations: Mapping[str, ColumnObservation], row_count: int,
-) -> dict[str, str]:
-    """Find labeled running totals corroborated by a single observed time axis."""
+def _running_total_grains(
+    observations: Mapping[str, ColumnObservation], row_count: int, panel_entities: Mapping[str, set[str]],
+) -> dict[str, tuple[str, str | None]]:
+    """Find labeled running totals corroborated by a time series or a verified panel."""
     time_columns = [obs for obs in observations.values() if obs.logical_type == "temporal"]
     if row_count < 3 or len(time_columns) != 1:
         return {}
     time = time_columns[0]
-    if not time.distinct_count_exact or time.distinct_count != row_count:
+    if not time.distinct_count_exact or time.missing_count or time.distinct_count < 3:
         return {}
+    entity_name = None
+    if time.distinct_count != row_count:
+        entities = panel_entities.get(time.name, set())
+        if len(entities) != 1:
+            return {}
+        entity_name, = entities
 
     candidates = []
     for name, obs in observations.items():
@@ -129,11 +135,21 @@ def _running_total_time_columns(
     if not candidates:
         return {}
 
-    order = time.series.reset_index(drop=True).sort_values().index
-    return {
-        obs.name: time.name
-        for obs in candidates if obs.series.iloc[order].is_monotonic_increasing
-    }
+    order = time.series.reset_index(drop=True).sort_values(kind="stable").index
+    ordered_entities = None if entity_name is None else observations[entity_name].series.iloc[order]
+    result = {}
+    for obs in candidates:
+        values = obs.series.iloc[order]
+        if ordered_entities is None:
+            supported = values.is_monotonic_increasing
+        else:
+            supported = all(
+                group.is_monotonic_increasing and group.iloc[0] != group.iloc[-1]
+                for _, group in values.groupby(ordered_entities.array, observed=True, sort=False)
+            )
+        if supported:
+            result[obs.name] = time.name, entity_name
+    return result
 
 
 def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> DatasetContext:
@@ -177,7 +193,6 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         for name, obs in observations.items()
     }
     stats = {name: statistics for name, (statistics, _, _) in profiles.items()}
-    running_total_times = {} if exact_row_limit_exceeded else _running_total_time_columns(observations, nrows)
     metadata = df.attrs.get("oribi_summary_statistics", {})
     if not isinstance(metadata, Mapping):
         metadata = {}
@@ -236,6 +251,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     # A verified pair covering the full cross product has exactly one record
     # for every entity at every observed timestamp.
     panel_time_columns = set()
+    panel_entities: dict[str, set[str]] = {}
     for candidate in key_candidates:
         if not candidate.verified_unique or len(candidate.columns) != 2:
             continue
@@ -247,6 +263,11 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
                 and cardinalities[time_name].unique_count * cardinalities[entity_name].unique_count == nrows
             ):
                 panel_time_columns.add(time_name)
+                if structural_roles[entity_name] == "identifier":
+                    panel_entities.setdefault(time_name, set()).add(entity_name)
+    running_total_grains = (
+        {} if exact_row_limit_exceeded else _running_total_grains(observations, nrows, panel_entities)
+    )
     relationships = detect_relationships(
         df,
         {name: role for name, role in structural_roles.items() if exact_distinct[name]},
@@ -274,7 +295,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
             ),
             non_finite_count=profiles[name][2],
             declared_additivity=additivity.get(name),
-            running_total_time=running_total_times.get(name),
+            running_total_grain=running_total_grains.get(name),
         )
         if obs.logical_type == "temporal":
             warnings += temporal_gap_warnings(
