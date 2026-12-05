@@ -33,6 +33,7 @@ class ColumnObservation:
     is_decimal: bool = False
     is_float: bool = False
     finite_count: int = 0
+    int64_sum_verified: bool = False
 
     @cached_property
     def positive_whole_counts(self) -> bool:

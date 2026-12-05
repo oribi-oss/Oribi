@@ -1489,6 +1489,27 @@ def test_ratio_accumulator_range_keeps_safe_signed_integer_sums(revenue):
     assert not any("64-bit integer accumulator" in caveat for caveat in _metric(context, "total_revenue").caveats)
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_ratio_accumulator_range_keeps_safe_sums_with_an_outlier(sign):
+    amounts = [sign * value for value in (2**62, 1, 2, 5)]
+    frame = pd.DataFrame({
+        "line_id": [1, 2, 3, 4],
+        "revenue": amounts,
+        "quantity": [1, 2, 3, 4],
+    })
+    expected = sum(amounts)
+    with sqlite3.connect(":memory:") as connection:
+        frame.to_sql("dataset", connection, index=False)
+        assert connection.execute("SELECT SUM(revenue) FROM dataset").fetchone() == (expected,)
+
+    context = inspect(frame, options=ProfileOptions(top_k=0))
+    ratio = _metric(context, "revenue_per_unit")
+    assert _eval_sql(frame, ratio.sql) == pytest.approx(expected / 10)
+    total = _metric(context, "total_revenue")
+    assert total.sql == "SUM(revenue)"
+    assert not any("64-bit integer accumulator" in caveat for caveat in total.caveats)
+
+
 def test_ratio_accumulator_range_uses_entity_grain_for_each_side():
     frame = pd.DataFrame({
         "order_id": [order for order in range(1, 5) for _ in range(3)],

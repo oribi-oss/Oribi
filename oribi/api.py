@@ -323,6 +323,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         unchecked_measures=grain_facts.unchecked_measures,
         measure_pair_counts=grain_facts.measure_pair_counts,
         entities_without_measure=grain_facts.entities_without_measure,
+        verified_int64_sums=frozenset(name for name, obs in observations.items() if obs.int64_sum_verified),
         has_unsupported_repeating_id=has_unsupported_repeating_id,
     )
     return DatasetContext(
