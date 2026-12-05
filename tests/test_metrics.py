@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 from decimal import Decimal
 
@@ -381,6 +382,37 @@ def _eval_sql(frame: pd.DataFrame, sql: str) -> float:
         row = conn.execute(query).fetchone()
         assert row is not None and row[0] is not None
         return float(row[0])
+
+
+@pytest.mark.parametrize(("column", "blocked", "available"), [
+    ("revenue", {"revenue_per_unit", "profit_margin"}, set()),
+    ("quantity", {"revenue_per_unit"}, {"profit_margin"}),
+    ("profit", {"profit_margin"}, {"revenue_per_unit"}),
+])
+@pytest.mark.parametrize("infinite", [float("inf"), float("-inf")])
+def test_nonfinite_measure_inputs_block_only_affected_ratios(column, blocked, available, infinite):
+    frame = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "revenue": [10.5, 20.5, 30.5, 50.5],
+        "profit": [3.0, 5.0, 7.0, 8.0],
+        "quantity": [2.0, 5.0, 6.0, 7.0],
+    })
+    finite = {metric.name: metric for metric in inspect(frame).metrics}
+    for metric_name in blocked:
+        assert _eval_sql(frame, finite[metric_name].sql) > 0
+
+    frame.loc[2, column] = infinite
+    for metric_name in blocked:
+        assert _eval_sql(frame, finite[metric_name].sql) in (0.0, infinite)
+    result = inspect(frame)
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert blocked.isdisjoint(metrics)
+    assert available <= metrics.keys()
+    for metric_name in available:
+        assert math.isfinite(_eval_sql(frame, metrics[metric_name].sql))
+    total = metrics[f"total_{column}"]
+    assert _eval_sql(frame, total.sql) == infinite
+    assert any("non-finite values" in caveat for caveat in total.caveats)
 
 
 def test_decimal_measure_ratio_avoids_integer_division():

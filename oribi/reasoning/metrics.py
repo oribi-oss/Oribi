@@ -1199,6 +1199,14 @@ def _build_measure_ratio(
     has_duplicate_rows: bool,
     paired_row_count: int | None,
 ) -> _Candidate | None:
+    # SQL sums include infinities even when the numeric profile excludes them.
+    # An infinite denominator can otherwise turn a bad input into a plausible zero.
+    if any(
+        warning.code == "non_finite_measure_values"
+        for col in (numerator, denominator)
+        for warning in col.warnings
+    ):
+        return None
     confidence = _pair_measure_confidence(numerator, denominator, row_count)
     evidence_list = [
         Evidence(
