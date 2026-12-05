@@ -55,6 +55,33 @@ def test_observed_measure_pair_coverage_keeps_aggregate_sql(quantity, paired_cou
     assert inspect(frame.iloc[:, ::-1]).metrics == context.metrics
 
 
+@pytest.mark.parametrize(("revenue", "quantity", "expected_rows", "expected_ratio"), [
+    ([10.0, 20.0, 30.0, 40.0], [2.0, None, None, 8.0], (2, 0), 10.0),
+    ([10.0, 20.0, None, 40.0], [2.0, None, 6.0, 8.0], (1, 1), 70 / 16),
+    ([10.0, None, None, 40.0], [2.0, None, None, 8.0], (0, 0), 5.0),
+])
+def test_ratio_caveat_identifies_rows_with_only_one_measure(revenue, quantity, expected_rows, expected_ratio):
+    frame = pd.DataFrame({"revenue": revenue, "quantity": quantity})
+    result = inspect(frame)
+    ratio = _metric(result, "revenue_per_unit")
+    assert _evaluate(frame, ratio.sql) == expected_ratio
+    evidence = next(e for e in ratio.evidence if e.code == "measure_pair_coverage")
+    assert (evidence.details["numerator_only_rows"], evidence.details["denominator_only_rows"]) == expected_rows
+    caveats = [c for c in ratio.caveats if c.startswith("Paired observation coverage for ")]
+    if not any(expected_rows):
+        assert not caveats
+        return
+    caveat, = caveats
+    assert "SUMs use different rows" in caveat
+    assert caveat in result.to_markdown()
+    assert caveat in result.to_json()
+    for budget in [*range(100, 1601, 100), 8000]:
+        report = result.to_context(max_chars=budget)
+        lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
+        if lines or budget == 8000:
+            assert len(lines) == 1 and caveat in lines[0]
+
+
 @pytest.mark.parametrize("options", [
     ProfileOptions(max_exact_rows=3),
     ProfileOptions(max_relationship_columns=0),
@@ -92,3 +119,56 @@ def test_complementary_rows_at_shared_entity_grain_keep_deduplicated_ratio():
     assert _evaluate(frame, ratio.sql) == 5.0
     assert any(e.code == "measure_constant_per_entity" for e in ratio.evidence)
     assert not any(e.code.startswith("measure_pair_coverage") for e in ratio.evidence)
+    assert not any(e.code == "measure_entity_coverage_incomplete" for e in ratio.evidence)
+
+
+@pytest.mark.parametrize(("revenue", "missing", "expected"), [
+    ([10.0, 10.0, 20.0, 20.0, 30.0, 30.0], {"quantity": 1}, 10.0),
+    ([10.0, 10.0, None, None, 30.0, 30.0], {"revenue": 1, "quantity": 1}, 40 / 6),
+])
+def test_ratio_caveat_reports_missing_observations_at_shared_entity_grain(revenue, missing, expected):
+    frame = pd.DataFrame({
+        "order_id": [1, 1, 2, 2, 3, 3],
+        "revenue": revenue,
+        "quantity": [2.0, 2.0, 4.0, 4.0, None, None],
+    })
+    result = inspect(frame)
+    ratio = _metric(result, "revenue_per_unit")
+    assert "GROUP BY order_id" in ratio.sql
+    assert _evaluate(frame, ratio.sql) == pytest.approx(expected)
+    evidence = next(e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete")
+    assert evidence.details["entity_column"] == "order_id"
+    assert evidence.details["entities_without_measure"] == missing
+    caveat, = [c for c in ratio.caveats if c.startswith("Paired observation coverage for ")]
+    assert "at order_id grain" in caveat
+    assert caveat in result.to_markdown()
+    for budget in [*range(150, 1501, 150), 8000]:
+        report = result.to_context(max_chars=budget)
+        lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
+        if lines or budget == 8000:
+            assert len(lines) == 1 and caveat in lines[0]
+
+
+@pytest.mark.parametrize(("quantity", "paired_entities"), [
+    ([None, None, None, None, 2.0, 2.0, 4.0, 4.0], 0),
+    ([None, None, 2.0, 2.0, None, None, 4.0, 4.0], 1),
+])
+def test_ratio_checks_overlap_when_both_inputs_are_missing_entire_entities(quantity, paired_entities):
+    frame = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(2)],
+        "line_id": list(range(10, 18)),
+        "revenue": [10.0, 10.0, 20.0, 20.0, None, None, None, None],
+        "quantity": quantity,
+    })
+    result = inspect(frame)
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert _evaluate(frame, metrics["total_revenue"].sql) == 30.0
+    assert _evaluate(frame, metrics["total_quantity"].sql) == 6.0
+    if not paired_entities:
+        assert "revenue_per_unit" not in metrics
+    else:
+        ratio = metrics["revenue_per_unit"]
+        assert "GROUP BY order_id" in ratio.sql
+        assert _evaluate(frame, ratio.sql) == 5.0
+        evidence = next(e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete")
+        assert evidence.details["paired_entity_count"] == paired_entities

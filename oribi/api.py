@@ -16,6 +16,7 @@ from .profiling.columns import profile_column
 from .profiling.measure_pairs import declared_measure_relationships
 from .profiling.observations import AnalysisSession
 from .profiling.relationships import (
+    count_shared_measure_entities,
     detect_metric_grain_facts,
     detect_relationships,
     infer_column_relationships,
@@ -324,6 +325,10 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         measure_pair_counts=grain_facts.measure_pair_counts,
         entities_without_measure=grain_facts.entities_without_measure,
         has_unsupported_repeating_id=has_unsupported_repeating_id,
+        count_shared_entities=(
+            None if exact_row_limit_exceeded
+            else lambda entity, numerator, denominator: count_shared_measure_entities(df, entity, numerator, denominator)
+        ),
     )
     return DatasetContext(
         profile=DatasetProfile(
