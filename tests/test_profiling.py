@@ -173,18 +173,38 @@ def test_decimal_dispersion_survives_an_offset_much_larger_than_its_span():
     assert any(metric.name == "total_amount" for metric in result.metrics)
 
 
-@pytest.mark.parametrize(("values", "expected"), [
-    (["-1e308", "0", "1e308"], 1e308),
-    (["-1e308", "1e308"], math.sqrt(2) * 1e308),
-    (["-1.7e308", "1.7e308"], None),
+@pytest.mark.parametrize("storage", ["object", "arrow"])
+def test_decimal_quartiles_interpolate_before_rounding(storage):
+    values = [Decimal("9007199254740994.75"), Decimal("9007199254740992.50")]
+    dtype = object if storage == "object" else pd.ArrowDtype(pytest.importorskip("pyarrow").decimal128(18, 2))
+    frame = pd.DataFrame({"amount": pd.Series(values, dtype=dtype)})
+    stats = inspect(frame).get_column("amount").statistics
+
+    expected = {
+        "0.25": float(Decimal("9007199254740993.0625")),
+        "0.5": float(Decimal("9007199254740993.625")),
+        "0.75": float(Decimal("9007199254740994.1875")),
+    }
+    assert stats.quantiles == expected
+    assert stats.quantiles["0.5"] == stats.median
+    without_quantiles = inspect(frame, options=ProfileOptions(include_quantiles=False))
+    assert without_quantiles.get_column("amount").statistics.median == expected["0.5"]
+    assert without_quantiles.get_column("amount").statistics.quantiles == {}
+
+
+@pytest.mark.parametrize(("values", "expected", "upper_quartile"), [
+    (["-1e308", "0", "1e308"], 1e308, 5e307),
+    (["-1e308", "1e308"], math.sqrt(2) * 1e308, 5e307),
+    (["-1.7e308", "1.7e308"], None, 8.5e307),
 ])
-def test_decimal_dispersion_is_restored_without_converting_the_span_to_float(values, expected):
+def test_decimal_dispersion_is_restored_without_converting_the_span_to_float(values, expected, upper_quartile):
     frame = pd.DataFrame({"amount": pd.Series([Decimal(value) for value in values], dtype=object)})
     stats = inspect(frame).get_column("amount").statistics
     if expected is None:
         assert stats.standard_deviation is None
     else:
         assert stats.standard_deviation == pytest.approx(expected)
+    assert stats.quantiles == {"0.25": -upper_quartile, "0.5": 0.0, "0.75": upper_quartile}
 
 
 def test_numeric_quantiles_without_finite_values_are_empty():
