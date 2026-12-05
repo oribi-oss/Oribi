@@ -1,5 +1,7 @@
 """Structured warnings and aggregation recommendations."""
 
+from typing import TypeGuard
+
 from ..models.evidence import Evidence, Recommendation, SemanticContext, Warning
 from ..models.profile import StatisticsContext
 from .semantic import column_name_words
@@ -44,11 +46,15 @@ _DECLARED_ADDITIVITY = {
 }
 
 
+def has_additivity_restriction(declaration: object) -> TypeGuard[str]:
+    return isinstance(declaration, str) and declaration in _DECLARED_ADDITIVITY
+
+
 def _restrict_additivity(
     recommendations: list[Recommendation], declaration: object,
     *, preserve_rationale: bool,
 ) -> list[Recommendation]:
-    if not isinstance(declaration, str) or declaration not in _DECLARED_ADDITIVITY:
+    if not has_additivity_restriction(declaration):
         return recommendations
     sum_disposition, sum_reason, mean_reason = _DECLARED_ADDITIVITY[declaration]
     source = Evidence(
