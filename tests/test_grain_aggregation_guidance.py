@@ -1,6 +1,7 @@
 import sqlite3
 
 import pandas as pd
+import pytest
 
 from oribi import ProfileOptions, inspect
 
@@ -51,6 +52,27 @@ def test_partially_covered_entity_grain_does_not_offer_a_total_or_ratio():
     assert operations["SUM"].evidence[-1].details["entity_columns"] == ()
     assert "missing entity identifiers" in operations["SUM"].rationale
     assert all("revenue" not in metric.columns for metric in result.metrics)
+
+
+@pytest.mark.parametrize("missing_order_id", [False, True])
+def test_repeated_measures_are_not_linked_to_row_grain(missing_order_id):
+    frame = pd.DataFrame({
+        "order_id": [f"order-{row // 3}" for row in range(30)],
+        "line_id": list(range(1, 31)),
+        "revenue": [12.5 + 2 * (row // 3) for row in range(30)],
+        "quantity": list(range(2, 32)),
+    })
+    if missing_order_id:
+        frame.loc[29, "order_id"] = None
+    result = inspect(frame)
+    assert result.grain.columns == ("line_id",)
+    assert _aggregations(result, "revenue")["SUM"].disposition == "caution"
+    assert all(rel.kind != "measure_at_grain" for rel in result.get_column("revenue").relationships)
+    row_grain = next(rel for rel in result.get_column("quantity").relationships if rel.kind == "measure_at_grain")
+    assert row_grain.related_columns == ("line_id",)
+    report = result.to_context(max_chars=20_000)
+    assert "revenue is a quantitative measure at line_id" not in report
+    assert "quantity is a quantitative measure at line_id" in report
 
 
 def test_skipped_entity_scan_does_not_claim_repeated_measure_evidence():

@@ -332,13 +332,18 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     # The metric planner already uses these facts when choosing grain-aware SQL.
     # Apply the same evidence to the public guidance for aggregating raw rows.
     repeated_measures = entities_by_measure.keys() | grain_facts.partially_covered_measures
-    columns = [
-        replace(column, recommendations=qualify_repeated_measure_aggregations(
-            column.recommendations, tuple(entities_by_measure.get(column.name, ())),
-        ))
-        if column.name in repeated_measures else column
-        for column in columns
-    ]
+    for index, column in enumerate(columns):
+        if column.name not in repeated_measures:
+            continue
+        columns[index] = replace(
+            column,
+            recommendations=qualify_repeated_measure_aggregations(
+                column.recommendations, tuple(entities_by_measure.get(column.name, ())),
+            ),
+            # The observed repetition weakens the row-grain interpretation
+            # without establishing the true grain of the measure.
+            relationships=tuple(rel for rel in column.relationships if rel.kind != "measure_at_grain"),
+        )
     return DatasetContext(
         profile=DatasetProfile(
             nrows, ncols, duplicates, duplicate_rate, _profile_index(df),
