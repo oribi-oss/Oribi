@@ -67,6 +67,8 @@ Columns whose names end in `temperature`, optionally followed by a unit (for exa
 
 ### Declare limits on measure additivity
 
+Names beginning or ending with `cumulative` or `running_total` can trigger a caution when the data corroborates the hint. Oribi checks for one complete, unique timestamp column and at least three readings. All readings must be finite, vary across the series, and never decrease in timestamp order. Oribi withholds inferred totals for matching columns and advises checking the intervals and resets. Explicit source declarations take precedence.
+
 When a source documents what each value represents, set `frame.attrs["oribi_measure_additivity"]` before calling `inspect()`. For example:
 
 ```python

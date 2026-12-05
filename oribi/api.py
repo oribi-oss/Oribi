@@ -14,7 +14,7 @@ from .models.profile import DatasetProfile, IndexContext
 from .profiling.cardinality import profile_cardinality
 from .profiling.columns import profile_column
 from .profiling.measure_pairs import declared_measure_relationships
-from .profiling.observations import AnalysisSession
+from .profiling.observations import AnalysisSession, ColumnObservation
 from .profiling.relationships import (
     detect_metric_grain_facts,
     detect_relationships,
@@ -104,6 +104,38 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, bool(index.is_unique))
 
 
+def _running_total_time_columns(
+    observations: Mapping[str, ColumnObservation], row_count: int,
+) -> dict[str, str]:
+    """Find labeled running totals corroborated by a single observed time axis."""
+    time_columns = [obs for obs in observations.values() if obs.logical_type == "temporal"]
+    if row_count < 3 or len(time_columns) != 1:
+        return {}
+    time = time_columns[0]
+    if not time.distinct_count_exact or time.distinct_count != row_count:
+        return {}
+
+    candidates = []
+    for name, obs in observations.items():
+        if obs.logical_type != "numeric" or obs.finite_count != row_count or obs.distinct_count < 2:
+            continue
+        words = column_name_words(name)
+        if words and (
+            "cumulative" in (words[0], words[-1])
+            or words[:2] == ["running", "total"]
+            or words[-2:] == ["running", "total"]
+        ):
+            candidates.append(obs)
+    if not candidates:
+        return {}
+
+    order = time.series.reset_index(drop=True).sort_values().index
+    return {
+        obs.name: time.name
+        for obs in candidates if obs.series.iloc[order].is_monotonic_increasing
+    }
+
+
 def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> DatasetContext:
     """Profile a pandas DataFrame and return its analytical context snapshot.
 
@@ -145,6 +177,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         for name, obs in observations.items()
     }
     stats = {name: statistics for name, (statistics, _, _) in profiles.items()}
+    running_total_times = {} if exact_row_limit_exceeded else _running_total_time_columns(observations, nrows)
     metadata = df.attrs.get("oribi_summary_statistics", {})
     if not isinstance(metadata, Mapping):
         metadata = {}
@@ -241,6 +274,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
             ),
             non_finite_count=profiles[name][2],
             declared_additivity=additivity.get(name),
+            running_total_time=running_total_times.get(name),
         )
         if obs.logical_type == "temporal":
             warnings += temporal_gap_warnings(

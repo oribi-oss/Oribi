@@ -12,7 +12,9 @@ def aggregation_conditions(recommendations: Iterable[Recommendation], role: str)
             conditions.append(rec.rationale)
             continue
         balance_snapshot = any(e.code == "name_balance_snapshot_hint" for e in rec.evidence)
-        if rec.operation == "SUM" and role == "measure":
+        if any(e.code == "observed_running_total" for e in rec.evidence):
+            conditions.append(rec.rationale)
+        elif rec.operation == "SUM" and role == "measure":
             conditions.append("SUM across entities only at a common as-of time" if balance_snapshot else "SUM only for additive quantities")
         elif rec.operation == "MEAN" and role == "measure":
             if balance_snapshot:
