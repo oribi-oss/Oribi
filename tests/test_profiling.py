@@ -158,6 +158,35 @@ def test_decimal_moments_preserve_fractional_steps(origin, storage):
     assert set(dict(stats.top_values)) == set(amounts)
 
 
+def test_decimal_dispersion_survives_an_offset_much_larger_than_its_span():
+    offset = "1" + "0" * 300
+    fractional_prefix = "0" * 99
+    values = [Decimal(f"{offset}.{fractional_prefix}{step}") for step in (1, 2, 3, 4)]
+    result = inspect(pd.DataFrame({"amount": pd.Series(values, dtype=object)}))
+    column = result.get_column("amount")
+
+    assert column.statistics.minimum == values[0]
+    assert column.statistics.maximum == values[-1]
+    assert column.statistics.standard_deviation == pytest.approx(math.sqrt(5 / 3) * 1e-100, abs=0)
+    assert column.statistics.skewness == pytest.approx(0)
+    assert column.semantic.role == "measure"
+    assert any(metric.name == "total_amount" for metric in result.metrics)
+
+
+@pytest.mark.parametrize(("values", "expected"), [
+    (["-1e308", "0", "1e308"], 1e308),
+    (["-1e308", "1e308"], math.sqrt(2) * 1e308),
+    (["-1.7e308", "1.7e308"], None),
+])
+def test_decimal_dispersion_is_restored_without_converting_the_span_to_float(values, expected):
+    frame = pd.DataFrame({"amount": pd.Series([Decimal(value) for value in values], dtype=object)})
+    stats = inspect(frame).get_column("amount").statistics
+    if expected is None:
+        assert stats.standard_deviation is None
+    else:
+        assert stats.standard_deviation == pytest.approx(expected)
+
+
 def test_numeric_quantiles_without_finite_values_are_empty():
     frame = pd.DataFrame({"amount": [float("-inf"), float("inf"), None]})
     column = inspect(frame).get_column("amount")

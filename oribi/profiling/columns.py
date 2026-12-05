@@ -241,22 +241,28 @@ def _float_sample_skewness(sample: pd.Series) -> float | None:
 
 
 def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
-    # Translate and scale before conversion to float64 so small differences
-    # survive a large offset and a wide signed range cannot overflow.
     # Values that round to zero can have arbitrarily negative exponents in an
     # object column. Keep their exact bounds without building huge denominators.
     exact = [Fraction(value) if float(value) else Fraction(0) for value in decimals]
     minimum, maximum = min(decimals), max(decimals)
     origin = min(exact)
-    scale = max(abs(origin), abs(max(exact))) or Fraction(1)
-    centered = pd.Series([float((value - origin) / scale) for value in exact], dtype="float64")
-    deviation = _float_sample_deviation(centered) * float(scale) if len(exact) > 1 else None
+    # Translate and scale by the exact span so a large offset cannot round
+    # away small differences before float64 dispersion is computed.
+    span = max(exact) - origin or Fraction(1)
+    centered = pd.Series([float((value - origin) / span) for value in exact], dtype="float64")
+    deviation = None
+    if len(exact) > 1:
+        # The span can exceed float64 even when the deviation is representable.
+        try:
+            deviation = float(Fraction(_float_sample_deviation(centered)) * span)
+        except OverflowError:
+            pass
     values: dict[str, Any] = {
         "minimum": minimum,
         "maximum": maximum,
         "mean": float(sum(exact) / len(exact)),
         "median": float(median(exact)),
-        "standard_deviation": deviation if deviation is not None and math.isfinite(deviation) else None,
+        "standard_deviation": deviation,
     }
     if include_quantiles:
         # Quantiles use the same float interpolation as the other numeric profiles.
