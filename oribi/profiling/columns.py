@@ -269,6 +269,23 @@ def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) 
     return values, any(value.denominator != 1 for value in exact)
 
 
+def _verify_int64_sum(sample: pd.Series) -> bool:
+    """Check each sign separately to cover every possible accumulation order."""
+    limit = 1 << 63
+    positive, negative = 0, 0
+    for value in sample:
+        integer = int(value)
+        if integer > 0:
+            positive += integer
+            if positive >= limit:
+                return False
+        else:
+            negative += integer
+            if negative < -limit:
+                return False
+    return True
+
+
 def profile_column(
     obs: ColumnObservation, row_count: int, top_k: int, include_quantiles: bool,
 ) -> tuple[StatisticsContext, bool, int]:
@@ -330,7 +347,10 @@ def profile_column(
             maximum = finite.max() if len(finite) else None
             dispersion_sample = sample
             if minimum is not None and maximum is not None and pd.api.types.is_integer_dtype(sample.dtype):
-                if max(abs(int(minimum)), abs(int(maximum))) >= 2**53:
+                magnitude = max(abs(int(minimum)), abs(int(maximum)))
+                if magnitude * len(sample) >= 2**63:
+                    obs.int64_sum_verified = _verify_int64_sum(sample)
+                if magnitude >= 2**53:
                     # Translate in Python integers before float conversion to
                     # preserve small differences and avoid fixed-width overflow.
                     origin = int(minimum)

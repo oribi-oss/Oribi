@@ -277,6 +277,31 @@ def _sql_sum_numerator(col: ColumnContext) -> str:
 
 
 _FLOAT64_EXACT_INT_LIMIT = 1 << 53
+_SIGNED_INT64_LIMIT = 1 << 63
+
+
+def _integer_sum_may_overflow(
+    col: ColumnContext, determinant: ColumnContext | None, *, row_count: int,
+    verified_int64_sums: frozenset[str],
+) -> bool:
+    """Bound each sign separately so cancellation cannot hide a partial overflow."""
+    # Deduplicating is also safe when every signed subset of the raw rows fits.
+    if col.name in verified_int64_sums or _is_float_column(col) or _is_decimal_column(col):
+        return False
+    stats = col.statistics
+    if not isinstance(stats.minimum, Integral) or not isinstance(stats.maximum, Integral):
+        return False
+
+    observed = _observed_count(col, row_count)
+    term_limit = observed if determinant is None else min(observed, determinant.statistics.distinct_count)
+    positive_terms = negative_terms = term_limit
+    if stats.negative_count is not None:
+        negative_terms = min(negative_terms, stats.negative_count)
+        positive_terms = min(positive_terms, observed - stats.negative_count - (stats.zero_count or 0))
+    return (
+        positive_terms * max(int(stats.maximum), 0) >= _SIGNED_INT64_LIMIT
+        or negative_terms * min(int(stats.minimum), 0) < -_SIGNED_INT64_LIMIT
+    )
 
 
 def _bound_as_exact_int(bound: object) -> int | None:
@@ -692,6 +717,7 @@ def _infer_measure_totals(
     grain_is_unknown: bool,
     row_count: int,
     has_duplicate_rows: bool,
+    verified_int64_sums: frozenset[str],
 ) -> list[_Candidate]:
     results: list[_Candidate] = []
     for m_col in additive_measures:
@@ -764,6 +790,17 @@ def _infer_measure_totals(
                     f"{m_col.name} total is conditional: confirm that each row represents a disjoint observation before summing, because observation grain is unknown.",
                 )
             columns = (m_col.name,)
+        if _integer_sum_may_overflow(
+            m_col, det_col, row_count=row_count, verified_int64_sums=verified_int64_sums,
+        ):
+            statement = f"{m_col.name} may exceed a signed 64-bit integer accumulator during SUM."
+            evidence_list.append(Evidence(
+                "integer_sum_overflow_risk", statement, {"measure": m_col.name, "accumulator_bits": 64},
+            ))
+            caveats = _merge_caveats(
+                caveats,
+                f"{statement} Use a wider exact numeric accumulator if your SQL engine supports one.",
+            )
         priority_tier = 1 if named_measure else 2
         results.append(
             (
@@ -1198,6 +1235,7 @@ def _build_measure_ratio(
     row_count: int,
     has_duplicate_rows: bool,
     paired_row_count: int | None,
+    verified_int64_sums: frozenset[str],
 ) -> _Candidate | None:
     confidence = _pair_measure_confidence(numerator, denominator, row_count)
     evidence_list = [
@@ -1221,6 +1259,11 @@ def _build_measure_ratio(
     den_det = _pick_measure_determinant(
         denominator, constant_measures, col_by_name, grain_cols=grain_cols
     )
+    if any(
+        _integer_sum_may_overflow(col, det, row_count=row_count, verified_int64_sums=verified_int64_sums)
+        for col, det in ((numerator, num_det), (denominator, den_det))
+    ):
+        return None
     num_sql = _sql_col(numerator.name)
     den_sql = _sql_col(denominator.name)
     if num_det is None and den_det is None:
@@ -1335,6 +1378,7 @@ def _infer_measure_ratios(
     row_count: int,
     has_duplicate_rows: bool,
     paired_row_counts: Mapping[frozenset[str], int],
+    verified_int64_sums: frozenset[str],
 ) -> list[_Candidate]:
     revenue_cols = sorted(
         (
@@ -1378,6 +1422,7 @@ def _infer_measure_ratios(
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((prof_col.name, rev_col.name))),
+                verified_int64_sums=verified_int64_sums,
             )
         )
 
@@ -1408,6 +1453,7 @@ def _infer_measure_ratios(
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((rev_col.name, qty_col.name))),
+                verified_int64_sums=verified_int64_sums,
             )
         )
 
@@ -1465,6 +1511,7 @@ def infer_metrics(
     has_unsupported_repeating_id: bool = False,
     measure_pair_counts: Sequence[tuple[str, str, int]] = (),
     entities_without_measure: Sequence[tuple[str, str, int]] = (),
+    verified_int64_sums: frozenset[str] = frozenset(),
 ) -> tuple[MetricDefinition, ...]:
     """Infer conservative, evidence-backed analytical metric definitions.
 
@@ -1568,6 +1615,7 @@ def infer_metrics(
             grain_is_unknown=unknown_grain,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
+            verified_int64_sums=verified_int64_sums,
         ),
         *_infer_measure_per_entity(
             identifiers,
@@ -1602,6 +1650,7 @@ def infer_metrics(
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
             paired_row_counts={frozenset((left, right)): count for left, right, count in measure_pair_counts},
+            verified_int64_sums=verified_int64_sums,
         ) if candidate[1].columns[:2] not in declared_pairs),
     ]
     if not candidates:
