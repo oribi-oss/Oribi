@@ -147,3 +147,28 @@ def test_ratio_caveat_reports_missing_observations_at_shared_entity_grain(revenu
         lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
         if lines or budget == 8000:
             assert len(lines) == 1 and caveat in lines[0]
+
+
+@pytest.mark.parametrize(("quantity", "paired_entities"), [
+    ([None, None, None, None, 2.0, 2.0, 4.0, 4.0], 0),
+    ([None, None, 2.0, 2.0, None, None, 4.0, 4.0], 1),
+])
+def test_ratio_checks_overlap_when_both_inputs_are_missing_entire_entities(quantity, paired_entities):
+    frame = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(2)],
+        "line_id": list(range(10, 18)),
+        "revenue": [10.0, 10.0, 20.0, 20.0, None, None, None, None],
+        "quantity": quantity,
+    })
+    result = inspect(frame)
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert _evaluate(frame, metrics["total_revenue"].sql) == 30.0
+    assert _evaluate(frame, metrics["total_quantity"].sql) == 6.0
+    if not paired_entities:
+        assert "revenue_per_unit" not in metrics
+    else:
+        ratio = metrics["revenue_per_unit"]
+        assert "GROUP BY order_id" in ratio.sql
+        assert _evaluate(frame, ratio.sql) == 5.0
+        evidence = next(e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete")
+        assert evidence.details["paired_entity_count"] == paired_entities

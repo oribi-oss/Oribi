@@ -522,6 +522,18 @@ def detect_relationships(
     return tuple(sorted(ranked, key=lambda r: (r.source_column, r.target_column, r.kind)))
 
 
+def count_shared_measure_entities(
+    frame: pd.DataFrame, entity: str, numerator: str, denominator: str,
+) -> int | None:
+    """Count entities with both values, even when they appear on different rows."""
+    try:
+        observed = frame[[numerator, denominator]].notna()
+        by_entity = observed.groupby(frame[entity].array, sort=False, observed=True, dropna=True).any()
+        return int(by_entity.all(axis=1).sum())
+    except (TypeError, ValueError, NotImplementedError, AttributeError):
+        return None
+
+
 def _col_observed_count(col: ColumnContext, row_count: int) -> int:
     if col.cardinality is not None:
         return col.cardinality.observed_count
