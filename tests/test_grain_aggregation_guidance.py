@@ -27,6 +27,7 @@ def test_entity_grain_guidance_agrees_with_deduplicated_total_sql():
     assert revenue["SUM"].disposition == "caution"
     assert revenue["MEAN"].disposition == "caution"
     assert revenue["SUM"].evidence[-1].details["entity_columns"] == ("order_id",)
+    assert "Distinct records can have equal values" in revenue["SUM"].rationale
     assert "weight entities by their row counts" in revenue["MEAN"].rationale
     assert _aggregations(result, "quantity")["SUM"].disposition == "recommended"
 
@@ -39,6 +40,7 @@ def test_entity_grain_guidance_agrees_with_deduplicated_total_sql():
 
     for report in (result.to_markdown(), result.to_context(max_chars=20_000)):
         assert "Avoid summing raw rows" in report
+        assert "only after confirming the measure's business grain" in report
         assert "weight entities by their row counts" in report
 
 
@@ -52,6 +54,42 @@ def test_partially_covered_entity_grain_does_not_offer_a_total_or_ratio():
     assert operations["SUM"].evidence[-1].details["entity_columns"] == ()
     assert "missing entity identifiers" in operations["SUM"].rationale
     assert all("revenue" not in metric.columns for metric in result.metrics)
+    assert any(metric.name == "total_quantity" for metric in result.metrics)
+
+
+def test_missing_measure_on_an_unidentified_row_preserves_observed_entity_total():
+    frame = _orders()
+    frame.loc[5, ["order_id", "revenue"]] = None
+    frame.loc[0, "revenue"] = None
+    result = inspect(frame)
+    total = _aggregations(result, "revenue")["SUM"]
+    assert total.disposition == "caution"
+    assert total.evidence[-1].details["entity_columns"] == ("order_id",)
+    assert "missing entity identifiers" not in total.rationale
+    metric = next(m for m in result.metrics if m.name == "total_revenue")
+    assert metric.columns == ("revenue", "order_id")
+    with sqlite3.connect(":memory:") as connection:
+        frame.to_sql("dataset", connection, index=False)
+        assert connection.execute(metric.sql).fetchone() == (32.5,)
+
+
+def test_multiple_identifiers_are_evidence_for_separate_groupings():
+    frame = pd.DataFrame({
+        "customer_id": ["a"] * 4 + ["b"] * 4,
+        "order_id": [11, 11, 12, 12, 13, 13, 14, 14],
+        "line_id": list(range(1, 9)),
+        "revenue": [10.5] * 4 + [20.5] * 4,
+    })
+    result = inspect(frame)
+    total = _aggregations(result, "revenue")["SUM"]
+    assert total.evidence[-1].details["entity_columns"] == ("customer_id", "order_id")
+    assert "grouped separately by customer_id, order_id" in total.rationale
+    assert "Distinct records can have equal values" in total.rationale
+    metric = next(m for m in result.metrics if m.name == "total_revenue")
+    assert metric.columns == ("revenue", "customer_id")
+    with sqlite3.connect(":memory:") as connection:
+        frame.to_sql("dataset", connection, index=False)
+        assert connection.execute(metric.sql).fetchone() == (31.0,)
 
 
 @pytest.mark.parametrize("missing_order_id", [False, True])
@@ -66,6 +104,8 @@ def test_repeated_measures_are_not_linked_to_row_grain(missing_order_id):
         frame.loc[29, "order_id"] = None
     result = inspect(frame)
     assert result.grain.columns == ("line_id",)
+    assert all(rel.kind != "measure_at_grain" for rel in result.relationships)
+    assert all(rel["kind"] != "measure_at_grain" for rel in result.to_dict()["relationships"])
     assert _aggregations(result, "revenue")["SUM"].disposition == "caution"
     assert all(rel.kind != "measure_at_grain" for rel in result.get_column("revenue").relationships)
     row_grain = next(rel for rel in result.get_column("quantity").relationships if rel.kind == "measure_at_grain")

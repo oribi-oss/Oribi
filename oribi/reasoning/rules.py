@@ -208,15 +208,24 @@ def qualify_repeated_measure_aggregations(
     """Qualify row-level aggregations using observed entity-grain repetition."""
     if entity_columns:
         entities = ", ".join(entity_columns)
-        finding = f"Measure values are constant within each observed entity and repeat across rows, using {entities} as identifiers."
-        sum_guidance = "Avoid summing raw rows. Confirm the entity grain and total one observation per entity."
+        finding = (
+            f"Observed values are constant within groups when grouped separately by {entities}. "
+            "Distinct records can have equal values."
+        )
+        sum_guidance = (
+            "Avoid summing raw rows. Total one observation per entity only after confirming "
+            "the measure's business grain and that it can be summed across those entities."
+        )
     else:
-        finding = "Measure values repeat within observed entities, with missing entity identifiers for some values."
-        sum_guidance = "Avoid summing raw rows. Resolve the missing entity identifiers and confirm the grain before totaling."
+        finding = "Values repeat in the observed groups. Some measure values have missing entity identifiers."
+        sum_guidance = (
+            "Avoid summing raw rows. Resolve the missing identifiers and confirm the measure's business grain "
+            "and additivity before totaling."
+        )
     evidence = Evidence("observed_repeated_measure_grain", finding, {"entity_columns": entity_columns})
     guidance = {
         "SUM": f"{finding} {sum_guidance}",
-        "MEAN": "A mean across raw rows can weight entities by their row counts. Confirm the grain before averaging.",
+        "MEAN": "A mean across raw rows can weight entities by their row counts. Confirm the measure and grain before averaging.",
     }
     return tuple(
         Recommendation(rec.operation, "caution", guidance[rec.operation], (*rec.evidence, evidence))
