@@ -793,10 +793,13 @@ def _infer_measure_totals(
         if _integer_sum_may_overflow(
             m_col, det_col, row_count=row_count, verified_int64_sums=verified_int64_sums,
         ):
+            statement = f"{m_col.name} may exceed a signed 64-bit integer accumulator during SUM."
+            evidence_list.append(Evidence(
+                "integer_sum_overflow_risk", statement, {"measure": m_col.name, "accumulator_bits": 64},
+            ))
             caveats = _merge_caveats(
                 caveats,
-                f"{m_col.name} may exceed a signed 64-bit integer accumulator during SUM. "
-                "Use a wider exact numeric accumulator if your SQL engine supports one.",
+                f"{statement} Use a wider exact numeric accumulator if your SQL engine supports one.",
             )
         priority_tier = 1 if named_measure else 2
         results.append(

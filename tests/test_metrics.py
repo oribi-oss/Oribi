@@ -1534,6 +1534,33 @@ def test_ratio_accumulator_range_uses_entity_grain_for_each_side():
     assert any("64-bit integer accumulator" in caveat for caveat in _metric(mixed, "total_quantity").caveats)
 
 
+@pytest.mark.parametrize("deduplicated", [False, True])
+def test_ratio_accumulator_range_keeps_total_warning_with_compact_sql(deduplicated):
+    repeats = 2 if deduplicated else 1
+    frame = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(repeats)],
+        "line_id": list(range(1, 4 * repeats + 1)),
+        "revenue": [2**62 + order for order in range(4) for _ in range(repeats)],
+        "quantity": list(range(2, 4 * repeats + 2)),
+    })
+    result = inspect(frame)
+    metric = _metric(result, "total_revenue")
+    assert ("GROUP BY order_id" in metric.sql) == deduplicated
+    with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+        _eval_sql(frame, metric.sql)
+    caveat = next(c for c in metric.caveats if "64-bit integer accumulator" in c)
+    for budget in [*range(100, 1601, 100), 8000]:
+        lines = result.to_context(max_chars=budget).splitlines()
+        matching = [line for line in lines if line.startswith("- total_revenue ")]
+        if matching or budget == 8000:
+            assert len(matching) == 1 and caveat in matching[0]
+        if budget == 8000:
+            quantity_line = next(line for line in lines if line.startswith("- total_quantity "))
+            assert "64-bit integer accumulator" not in quantity_line
+    evidence = next(e for e in metric.evidence if e.code == "integer_sum_overflow_risk")
+    assert evidence.details["accumulator_bits"] == 64
+
+
 def test_large_integer_per_entity_averages_avoid_sqlite_sum_overflow():
     base = 2**62
     step = 2**50

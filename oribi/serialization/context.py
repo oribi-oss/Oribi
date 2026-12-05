@@ -310,6 +310,7 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             or "confirm that each row represents a disjoint observation" in c
             or "pre-sum float64 promotion" in c
             or c.startswith("Paired observation coverage for ")
+            or "may exceed a signed 64-bit integer accumulator during SUM" in c
         )]
         for caveat in required_caveats:
             line += f" · Caveat: {caveat}"
