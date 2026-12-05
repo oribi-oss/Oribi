@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 from ..models.evidence import Evidence, Recommendation, SemanticContext
 from ..profiling.observations import AnalysisSession, ColumnObservation
+from .rules import has_additivity_restriction
 
 
 def _pooled_recommendation(
@@ -67,18 +68,26 @@ def _pooled_recommendation(
 
 def summary_recommendations(
     semantic: SemanticContext, spec: Mapping[str, object], column: ColumnObservation,
-    session: AnalysisSession,
+    session: AnalysisSession, additivity: Mapping[str, object],
 ) -> tuple[Recommendation, ...]:
     summary = next((e for e in semantic.evidence if e.code == "summary_statistic"), None)
     if summary is None:
         return ()
     statistic = summary.details["statistic"]
     evidence = semantic.evidence
+    count = spec.get("count")
+    restricted_weight = (
+        statistic == "mean" and summary.details["declared"] and isinstance(count, str)
+        and count in session.observations
+        and has_additivity_restriction(additivity.get(count))
+    )
     if statistic == "mean":
         interpretation = (
             "A simple mean weights each group equally. A pooled mean requires comparable "
             "measurements, disjoint groups and the contributing count for each mean."
         )
+        if restricted_weight:
+            interpretation += " The source declares an additivity restriction on the contributing count."
     elif statistic in {"median", "percentile"}:
         interpretation = (
             f"Averages and medians of group {statistic}s describe the groups. Recovering the pooled "
@@ -89,7 +98,7 @@ def summary_recommendations(
 
     pooled = (
         _pooled_recommendation(statistic, evidence, spec, column, session)
-        if summary.details["declared"] else None
+        if summary.details["declared"] and not restricted_weight else None
     )
     recommendations = [
         Recommendation("SUM", "not_applicable", "Adding group summaries cannot recover an additive total.", evidence),

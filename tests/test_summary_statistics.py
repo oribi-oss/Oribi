@@ -142,6 +142,25 @@ def test_incomplete_or_incompatible_declarations_do_not_enable_pooling(changes):
     assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
 
 
+@pytest.mark.parametrize("partition", ["district", ["district", "age_band"]])
+@pytest.mark.parametrize("declaration", ["cumulative", "snapshot", "non_additive", "unknown"])
+def test_pooled_means_respect_source_restrictions_on_contributing_counts(partition, declaration):
+    frame = _districts().assign(age_band=["young", "older", "young"])
+    _declare_mean(frame, partition_by=partition)
+    frame.attrs["oribi_measure_additivity"] = {
+        "mean_income": "non_additive", "revenue": declaration, "household_count": [declaration],
+    }
+    assert "WEIGHTED MEAN" in _operations(inspect(frame), "mean_income")
+
+    frame.attrs["oribi_measure_additivity"]["household_count"] = declaration
+    result = inspect(frame)
+    operations = _operations(result, "mean_income")
+    assert "WEIGHTED MEAN" not in operations
+    assert operations["SUM"].disposition == "not_applicable"
+    assert "additivity restriction" in operations["MEAN"].rationale
+    assert "additivity restriction" in result.to_context(max_chars=20_000)
+
+
 def test_distinct_labels_can_still_cover_overlapping_populations():
     # The second household belongs to both groups.
     income = pd.Series([0., 30., 60., 90.])

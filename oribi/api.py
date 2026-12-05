@@ -237,7 +237,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         recommendations, warnings = reason_column(
             name, obs.logical_type, semantics[name], stats[name], nrows,
             summary_guidance=summary_recommendations(
-                semantics[name], summary_specs.get(name, {}), obs, session,
+                semantics[name], summary_specs.get(name, {}), obs, session, additivity,
             ),
             non_finite_count=profiles[name][2],
             declared_additivity=additivity.get(name),
