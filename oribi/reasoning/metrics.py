@@ -1193,6 +1193,7 @@ def _build_measure_ratio(
     col_by_name: dict[str, ColumnContext],
     *,
     grain_cols: set[str],
+    entities_without_measure: Mapping[tuple[str, str], int],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
     row_count: int,
@@ -1282,6 +1283,23 @@ def _build_measure_ratio(
             _dedup_caveat(numerator, num_det),
             _dedup_caveat(denominator, den_det),
         )
+        missing = {
+            col.name: count
+            for col in (numerator, denominator)
+            if (count := entities_without_measure.get((num_det.name, col.name)))
+        }
+        if missing:
+            gaps = ", ".join(f"{col} missing for {count:,}" for col, count in missing.items())
+            statement = f"At least one {num_det.name} value has no observation for a ratio input."
+            evidence_list.append(Evidence(
+                "measure_entity_coverage_incomplete", statement,
+                {"entity_column": num_det.name, "entities_without_measure": missing},
+            ))
+            caveats = _merge_caveats(
+                caveats,
+                f"Paired observation coverage for {numerator.name} and {denominator.name} at {num_det.name} "
+                f"grain is incomplete ({gaps}). Confirm the entity population before comparing the totals.",
+            )
     else:
         ctes: list[str] = []
         extra_caveats: list[str] = []
@@ -1344,6 +1362,7 @@ def _infer_measure_ratios(
     col_by_name: dict[str, ColumnContext],
     *,
     grain_cols: set[str],
+    entities_without_measure: Mapping[tuple[str, str], int],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
     row_count: int,
@@ -1387,6 +1406,7 @@ def _infer_measure_ratios(
                 ),
                 col_by_name,
                 grain_cols=grain_cols,
+                entities_without_measure=entities_without_measure,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
                 row_count=row_count,
@@ -1417,6 +1437,7 @@ def _infer_measure_ratios(
                 ),
                 col_by_name,
                 grain_cols=grain_cols,
+                entities_without_measure=entities_without_measure,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
                 row_count=row_count,
@@ -1563,6 +1584,7 @@ def infer_metrics(
         relationships, additive_measures, frozen_constant_measures,
     )
     declared_pairs = {metric.columns for _, metric in declared_ratios}
+    missing_entities = {(entity, measure): count for entity, measure, count in entities_without_measure}
     candidates: list[_Candidate] = [
         *declared_ratios,
         *_infer_entity_counts(
@@ -1593,9 +1615,7 @@ def infer_metrics(
             constant_measures=frozen_constant_measures,
             entity_determinants=frozen_determinants,
             unverified_measures=unverified_measures,
-            entities_without_measure={
-                (entity, measure): count for entity, measure, count in entities_without_measure
-            },
+            entities_without_measure=missing_entities,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),
@@ -1611,6 +1631,7 @@ def infer_metrics(
             additive_measures,
             col_by_name,
             grain_cols=grain_cols,
+            entities_without_measure=missing_entities,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
             row_count=row_count,

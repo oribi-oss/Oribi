@@ -119,3 +119,31 @@ def test_complementary_rows_at_shared_entity_grain_keep_deduplicated_ratio():
     assert _evaluate(frame, ratio.sql) == 5.0
     assert any(e.code == "measure_constant_per_entity" for e in ratio.evidence)
     assert not any(e.code.startswith("measure_pair_coverage") for e in ratio.evidence)
+    assert not any(e.code == "measure_entity_coverage_incomplete" for e in ratio.evidence)
+
+
+@pytest.mark.parametrize(("revenue", "missing", "expected"), [
+    ([10.0, 10.0, 20.0, 20.0, 30.0, 30.0], {"quantity": 1}, 10.0),
+    ([10.0, 10.0, None, None, 30.0, 30.0], {"revenue": 1, "quantity": 1}, 40 / 6),
+])
+def test_ratio_caveat_reports_missing_observations_at_shared_entity_grain(revenue, missing, expected):
+    frame = pd.DataFrame({
+        "order_id": [1, 1, 2, 2, 3, 3],
+        "revenue": revenue,
+        "quantity": [2.0, 2.0, 4.0, 4.0, None, None],
+    })
+    result = inspect(frame)
+    ratio = _metric(result, "revenue_per_unit")
+    assert "GROUP BY order_id" in ratio.sql
+    assert _evaluate(frame, ratio.sql) == pytest.approx(expected)
+    evidence = next(e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete")
+    assert evidence.details["entity_column"] == "order_id"
+    assert evidence.details["entities_without_measure"] == missing
+    caveat, = [c for c in ratio.caveats if c.startswith("Paired observation coverage for ")]
+    assert "at order_id grain" in caveat
+    assert caveat in result.to_markdown()
+    for budget in [*range(150, 1501, 150), 8000]:
+        report = result.to_context(max_chars=budget)
+        lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
+        if lines or budget == 8000:
+            assert len(lines) == 1 and caveat in lines[0]
