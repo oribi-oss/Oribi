@@ -1,11 +1,111 @@
 import pandas as pd
 import pytest
 
-from oribi import inspect
+from oribi import ProfileOptions, inspect
 
 
 def _ops(context, name):
     return {rec.operation: rec for rec in context.get_column(name).recommendations}
+
+
+def _time_series(name):
+    return pd.DataFrame({
+        "recorded_at": pd.to_datetime(["2026-05-03", "2026-05-01", "2026-05-04", "2026-05-02"]),
+        name: [14.5, 5.5, 20.0, 8.5],
+        "quantity": [8.0, 1.0, 9.0, 3.0],
+    })
+
+
+@pytest.mark.parametrize("name", ["cumulative_revenue", "revenue_running_total", "runningTotalRevenue"])
+def test_labeled_running_totals_are_corroborated_in_timestamp_order(name):
+    frame = _time_series(name)
+    result = inspect(frame)
+    operations = _ops(result, name)
+    assert result.get_column(name).semantic.role == "measure"
+    assert operations["SUM"].disposition == operations["MEAN"].disposition == "caution"
+    assert operations["SUM"].evidence[-1].code == "observed_running_total"
+    assert operations["SUM"].evidence[-1].details["time_column"] == "recorded_at"
+    assert all(name not in metric.columns for metric in result.metrics)
+    assert _ops(result, "quantity")["SUM"].disposition == "recommended"
+    assert any(metric.name == "total_quantity" for metric in result.metrics)
+    for report in (result.to_markdown(), result.to_context(max_chars=20_000)):
+        assert "running total" in report and "check intervals and resets" in report
+
+
+def _counter_panel():
+    frame = pd.DataFrame({
+        "meter_id": ["a", "b"] * 3,
+        "recorded_at": pd.to_datetime(["2026-05-01"] * 2 + ["2026-05-02"] * 2 + ["2026-05-03"] * 2),
+        "cumulative_revenue": [5.5, 105.5, 8.5, 108.5, 14.5, 114.5],
+        "quantity": [1.0, 2.0, 3.0, 5.0, 7.0, 9.0],
+    }).iloc[[4, 0, 3, 2, 5, 1]]
+    frame.index = [5] * len(frame)
+    return frame
+
+
+def test_running_totals_are_corroborated_per_entity_on_a_verified_time_panel():
+    frame = _counter_panel()
+    result = inspect(frame)
+    assert any(
+        key.verified_unique and set(key.columns) == {"meter_id", "recorded_at"}
+        for key in result.candidate_keys
+    )
+    name = "cumulative_revenue"
+    operations = _ops(result, name)
+    assert operations["SUM"].disposition == operations["MEAN"].disposition == "caution"
+    evidence = operations["SUM"].evidence[-1]
+    assert evidence.code == "observed_running_total"
+    assert evidence.details == {"entity_column": "meter_id", "time_column": "recorded_at"}
+    assert "Successive values within each meter_id" in result.to_context(max_chars=20_000)
+    assert all(name not in metric.columns for metric in result.metrics)
+    assert any(metric.name == "total_quantity" for metric in result.metrics)
+    assert inspect(frame.iloc[::-1]).get_column(name).recommendations == result.get_column(name).recommendations
+
+
+@pytest.mark.parametrize("variation", ["duplicate", "incomplete", "decreasing", "constant", "unlabeled"])
+def test_running_total_panel_requires_verified_grain_and_varying_increase_per_entity(variation):
+    frame = _counter_panel().reset_index(drop=True)
+    name = "cumulative_revenue"
+    if variation == "duplicate":
+        positions = frame.index[frame["meter_id"] == "a"]
+        frame.loc[positions[0], "recorded_at"] = frame.loc[positions[1], "recorded_at"]
+    elif variation == "incomplete":
+        frame = frame.iloc[:-1]
+    elif variation == "decreasing":
+        latest = frame["recorded_at"].max()
+        frame.loc[(frame["meter_id"] == "a") & (frame["recorded_at"] == latest), name] = 7.5
+    elif variation == "constant":
+        frame.loc[frame["meter_id"] == "a", name] = 5.5
+    else:
+        frame = frame.rename(columns={name: "revenue"})
+        name = "revenue"
+    total = _ops(inspect(frame), name)["SUM"]
+    assert total.disposition == "recommended"
+    assert all(e.code != "observed_running_total" for e in total.evidence)
+
+
+@pytest.mark.parametrize("variation", [
+    "unlabeled", "no_time", "duplicate_time", "missing_time", "additional_time", "decreasing", "limit", "source",
+])
+def test_running_total_inference_requires_usable_time_and_label(variation):
+    name = "revenue" if variation == "unlabeled" else "cumulative_revenue"
+    frame = _time_series(name)
+    options = ProfileOptions(max_exact_rows=3) if variation == "limit" else ProfileOptions()
+    if variation == "no_time":
+        frame = frame.drop(columns="recorded_at")
+    elif variation == "duplicate_time":
+        frame.loc[0, "recorded_at"] = frame.loc[1, "recorded_at"]
+    elif variation == "missing_time":
+        frame.loc[0, "recorded_at"] = pd.NaT
+    elif variation == "additional_time":
+        frame["other_time"] = frame["recorded_at"]
+    elif variation == "decreasing":
+        frame.loc[2, name] = 12.5
+    elif variation == "source":
+        frame.attrs["oribi_measure_additivity"] = {name: "non_additive"}
+    total = _ops(inspect(frame, options=options), name)["SUM"]
+    assert all(e.code != "observed_running_total" for e in total.evidence)
+    assert total.disposition == ("not_applicable" if variation == "source" else "recommended")
 
 
 @pytest.mark.parametrize(("declaration", "disposition", "excerpt"), [

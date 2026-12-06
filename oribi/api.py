@@ -15,7 +15,7 @@ from .models.profile import DatasetProfile, IndexContext
 from .profiling.cardinality import profile_cardinality
 from .profiling.columns import profile_column
 from .profiling.measure_pairs import declared_measure_relationships
-from .profiling.observations import AnalysisSession
+from .profiling.observations import AnalysisSession, ColumnObservation
 from .profiling.relationships import (
     detect_metric_grain_facts,
     detect_relationships,
@@ -108,6 +108,54 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     except (TypeError, ValueError):
         duplicates = len(index) - unique
     return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, bool(index.is_unique))
+
+
+def _running_total_grains(
+    observations: Mapping[str, ColumnObservation], row_count: int, panel_entities: Mapping[str, set[str]],
+) -> dict[str, tuple[str, str | None]]:
+    """Find labeled running totals corroborated by a time series or a verified panel."""
+    time_columns = [obs for obs in observations.values() if obs.logical_type == "temporal"]
+    if row_count < 3 or len(time_columns) != 1:
+        return {}
+    time = time_columns[0]
+    if not time.distinct_count_exact or time.missing_count or time.distinct_count < 3:
+        return {}
+    entity_name = None
+    if time.distinct_count != row_count:
+        entities = panel_entities.get(time.name, set())
+        if len(entities) != 1:
+            return {}
+        entity_name, = entities
+
+    candidates = []
+    for name, obs in observations.items():
+        if obs.logical_type != "numeric" or obs.finite_count != row_count or obs.distinct_count < 2:
+            continue
+        words = column_name_words(name)
+        if words and (
+            "cumulative" in (words[0], words[-1])
+            or words[:2] == ["running", "total"]
+            or words[-2:] == ["running", "total"]
+        ):
+            candidates.append(obs)
+    if not candidates:
+        return {}
+
+    order = time.series.reset_index(drop=True).sort_values(kind="stable").index
+    ordered_entities = None if entity_name is None else observations[entity_name].series.iloc[order]
+    result = {}
+    for obs in candidates:
+        values = obs.series.iloc[order]
+        if ordered_entities is None:
+            supported = values.is_monotonic_increasing
+        else:
+            supported = all(
+                group.is_monotonic_increasing and group.iloc[0] != group.iloc[-1]
+                for _, group in values.groupby(ordered_entities.array, observed=True, sort=False)
+            )
+        if supported:
+            result[obs.name] = time.name, entity_name
+    return result
 
 
 def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> DatasetContext:
@@ -214,6 +262,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     # A verified pair covering the full cross product has exactly one record
     # for every entity at every observed timestamp.
     panel_time_columns = set()
+    panel_entities: dict[str, set[str]] = {}
     for candidate in key_candidates:
         if not candidate.verified_unique or len(candidate.columns) != 2:
             continue
@@ -225,6 +274,11 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
                 and cardinalities[time_name].unique_count * cardinalities[entity_name].unique_count == nrows
             ):
                 panel_time_columns.add(time_name)
+                if structural_roles[entity_name] == "identifier":
+                    panel_entities.setdefault(time_name, set()).add(entity_name)
+    running_total_grains = (
+        {} if exact_row_limit_exceeded else _running_total_grains(observations, nrows, panel_entities)
+    )
     relationships = detect_relationships(
         df,
         {name: role for name, role in structural_roles.items() if exact_distinct[name]},
@@ -248,10 +302,11 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         recommendations, warnings = reason_column(
             name, obs.logical_type, semantics[name], stats[name], nrows,
             summary_guidance=summary_recommendations(
-                semantics[name], summary_specs.get(name, {}), obs, observations,
+                semantics[name], summary_specs.get(name, {}), obs, session, additivity,
             ),
             non_finite_count=profiles[name][2],
             declared_additivity=additivity.get(name),
+            running_total_grain=running_total_grains.get(name),
         )
         if obs.logical_type == "temporal":
             warnings += temporal_gap_warnings(
@@ -311,8 +366,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     if "oribi_measure_pairs" in df.attrs:
         repeated_measures = {measure for _, measure in grain_facts.entity_constant_measures}
         relationships += declared_measure_relationships(
-            df,
-            observations,
+            session,
             additive_names={
                 column.name for column in metric_columns
                 if is_additive_measure(column)
@@ -340,6 +394,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         unchecked_measures=grain_facts.unchecked_measures,
         measure_pair_counts=grain_facts.measure_pair_counts,
         entities_without_measure=grain_facts.entities_without_measure,
+        verified_int64_sums=frozenset(name for name, obs in observations.items() if obs.int64_sum_verified),
         has_unsupported_repeating_id=has_unsupported_repeating_id,
         temporal_repeated_measures=grain_facts.temporal_repeated_measures,
         unchecked_temporal_measures=grain_facts.unchecked_temporal_measures,

@@ -313,7 +313,7 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
         sql = _compact_metric_sql(metric.sql)
         line = f"- {metric.name} ({metric.confidence:.0%} confidence): {sql}"
         caveats = [" ".join(caveat.split()) for caveat in metric.caveats]
-        # Keep grain assumptions and skipped checks with the SQL even when
+        # Keep caveats that affect SQL validity with the SQL even when
         # optional evidence is dropped, or omit the entire metric if it cannot fit.
         dedup_caveat = None
         if any(item.code == _DEDUP_EVIDENCE_CODE for item in metric.evidence):
@@ -327,8 +327,10 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             or "confirm the intended observation grain before summing" in c
             or "for repeated timestamp-grain values" in c
             or "confirm that each row represents a disjoint observation" in c
+            or "contains non-finite values excluded from finite summaries" in c
             or "pre-sum float64 promotion" in c
             or c.startswith("Paired observation coverage for ")
+            or "may exceed a signed 64-bit integer accumulator during SUM" in c
         )]
         for caveat in required_caveats:
             line += f" · Caveat: {caveat}"

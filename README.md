@@ -72,6 +72,8 @@ Columns whose names end in `temperature`, optionally followed by a unit (for exa
 
 ### Declare limits on measure additivity
 
+Names beginning or ending with `cumulative` or `running_total` can trigger a caution when the data corroborates the hint. Oribi checks for one time axis with at least three distinct timestamps. For repeated timestamps, it requires a verified entity and timestamp key and one reading per entity at every timestamp. All readings must be finite, vary within each series, and never decrease in timestamp order. Oribi withholds inferred totals for matching columns and advises checking the intervals and resets. Explicit source declarations take precedence.
+
 When a source documents what each value represents, set `frame.attrs["oribi_measure_additivity"]` before calling `inspect()`. For example:
 
 ```python
@@ -109,7 +111,9 @@ income = inspect(districts).get_column("mean_income")
 weighted = next(r for r in income.recommendations if r.operation == "WEIGHTED MEAN")
 ```
 
-`comparable=True` declares that every row uses the same measure definition and units. `partition_by` names the column whose groups the source declares disjoint, and `count` names the denominator actually used for each arithmetic mean. Oribi checks for one row per group, finite means, and complete positive whole counts. With those inputs, `sum(mean × count) / sum(count)` gives **92.48** across households. The simple average across the three districts is **43.83**. Rounding the source means limits the precision of the pooled result. Distinct district labels and a nearby count column alone leave pooling unresolved.
+`comparable=True` declares that every row uses the same measure definition and units. `partition_by` names the column or list of columns that identify groups the source declares disjoint. For example, use `["district", "age_band"]` for one row per district and age band. Composite partitions must fit `max_key_columns` and `max_exact_rows`. `count` names the denominator actually used for each arithmetic mean. Oribi checks for one row per complete group key, finite means, and complete positive whole counts. With those inputs, `sum(mean × count) / sum(count)` gives **92.48** across households in the example above. The simple average across the three districts is **43.83**. Rounding the source means limits the precision of the pooled result. Distinct district labels and a nearby count column alone leave pooling unresolved.
+
+If `oribi_measure_additivity` restricts the contributing count, Oribi withholds the pooled mean. A cumulative count or snapshot cannot establish how many observations contributed to each group mean without further information.
 
 Supported `statistic` values are `mean`, `median`, `percentile`, `min`, and `max`. Comparable group minima and maxima with complete finite values support the matching bound across the represented groups, even when populations overlap. For unfamiliar numeric column names, the same metadata can identify the statistic. The source supplies the population definitions and units.
 

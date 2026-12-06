@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 from datetime import date
 from decimal import Decimal
@@ -382,6 +383,37 @@ def _eval_sql(frame: pd.DataFrame, sql: str) -> float:
         row = conn.execute(query).fetchone()
         assert row is not None and row[0] is not None
         return float(row[0])
+
+
+@pytest.mark.parametrize(("column", "blocked", "available"), [
+    ("revenue", {"revenue_per_unit", "profit_margin"}, set()),
+    ("quantity", {"revenue_per_unit"}, {"profit_margin"}),
+    ("profit", {"profit_margin"}, {"revenue_per_unit"}),
+])
+@pytest.mark.parametrize("infinite", [float("inf"), float("-inf")])
+def test_nonfinite_measure_inputs_block_only_affected_ratios(column, blocked, available, infinite):
+    frame = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "revenue": [10.5, 20.5, 30.5, 50.5],
+        "profit": [3.0, 5.0, 7.0, 8.0],
+        "quantity": [2.0, 5.0, 6.0, 7.0],
+    })
+    finite = {metric.name: metric for metric in inspect(frame).metrics}
+    for metric_name in blocked:
+        assert _eval_sql(frame, finite[metric_name].sql) > 0
+
+    frame.loc[2, column] = infinite
+    for metric_name in blocked:
+        assert _eval_sql(frame, finite[metric_name].sql) in (0.0, infinite)
+    result = inspect(frame)
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert blocked.isdisjoint(metrics)
+    assert available <= metrics.keys()
+    for metric_name in available:
+        assert math.isfinite(_eval_sql(frame, metrics[metric_name].sql))
+    total = metrics[f"total_{column}"]
+    assert _eval_sql(frame, total.sql) == infinite
+    assert any("non-finite values" in caveat for caveat in total.caveats)
 
 
 def test_decimal_measure_ratio_avoids_integer_division():
@@ -1454,6 +1486,112 @@ def test_disjoint_and_intrinsically_nonadditive_controls_keep_their_semantics():
     assert not any("disjoint observation" in c for c in _metric(disjoint, "total_revenue").caveats)
     context = inspect(pd.DataFrame({"order_id": [1, 1, 2, 2], "revenue": [1, 1, 2, 2]}))
     assert _metric(context, "order_count").caveats == ()
+
+
+@pytest.mark.parametrize("overflowing_column", ["revenue", "quantity"])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_ratio_accumulator_range_rejects_unsafe_partial_sums(overflowing_column, sign):
+    large = sign * (2**62 + 1)
+    frame = pd.DataFrame({
+        "line_id": [1, 2, 3, 4],
+        "revenue": [5, 6, 7, 8],
+        "quantity": [2, 3, 4, 5],
+    })
+    frame[overflowing_column] = [large, large + sign, -large, -large + 2 * sign]
+    with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+        _eval_sql(frame, f"SUM({overflowing_column})")
+
+    context = inspect(frame)
+    assert all(metric.name != "revenue_per_unit" for metric in context.metrics)
+    total = _metric(context, f"total_{overflowing_column}")
+    assert total.sql == f"SUM({overflowing_column})"
+    assert any("64-bit integer accumulator" in caveat for caveat in total.caveats)
+
+
+@pytest.mark.parametrize("revenue", [2**62 - 1, -(2**62)])
+def test_ratio_accumulator_range_keeps_safe_signed_integer_sums(revenue):
+    frame = pd.DataFrame({
+        "line_id": [1, 2],
+        "revenue": [revenue, revenue - (1 if revenue > 0 else -1)],
+        "quantity": [1, 2],
+    })
+    context = inspect(frame)
+    ratio = _metric(context, "revenue_per_unit")
+    assert ratio.sql == "1.0 * SUM(revenue) / NULLIF(SUM(quantity), 0)"
+    assert _eval_sql(frame, ratio.sql) == pytest.approx(sum(frame["revenue"].tolist()) / 3)
+    assert not any("64-bit integer accumulator" in caveat for caveat in _metric(context, "total_revenue").caveats)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_ratio_accumulator_range_keeps_safe_sums_with_an_outlier(sign):
+    amounts = [sign * value for value in (2**62, 1, 2, 5)]
+    frame = pd.DataFrame({
+        "line_id": [1, 2, 3, 4],
+        "revenue": amounts,
+        "quantity": [1, 2, 3, 4],
+    })
+    expected = sum(amounts)
+    with sqlite3.connect(":memory:") as connection:
+        frame.to_sql("dataset", connection, index=False)
+        assert connection.execute("SELECT SUM(revenue) FROM dataset").fetchone() == (expected,)
+
+    context = inspect(frame, options=ProfileOptions(top_k=0))
+    ratio = _metric(context, "revenue_per_unit")
+    assert _eval_sql(frame, ratio.sql) == pytest.approx(expected / 10)
+    total = _metric(context, "total_revenue")
+    assert total.sql == "SUM(revenue)"
+    assert not any("64-bit integer accumulator" in caveat for caveat in total.caveats)
+
+
+def test_ratio_accumulator_range_uses_entity_grain_for_each_side():
+    frame = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(3)],
+        "line_id": list(range(11, 23)),
+        "revenue": [2**60 + 1024 * order for order in range(4) for _ in range(3)],
+        "quantity": [order + 6 for order in range(4) for _ in range(3)],
+    })
+    with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+        _eval_sql(frame, "SUM(revenue)")
+    context = inspect(frame)
+    ratio = _metric(context, "revenue_per_unit")
+    assert "GROUP BY order_id" in ratio.sql
+    expected_total = 2**62 + 6144
+    assert _eval_sql(frame, ratio.sql) == pytest.approx(expected_total / 30)
+    total = _metric(context, "total_revenue")
+    assert _eval_sql(frame, total.sql) == expected_total
+    assert not any("64-bit integer accumulator" in caveat for caveat in total.caveats)
+
+    frame["quantity"] = [2**60 + offset for offset in range(len(frame))]
+    mixed = inspect(frame)
+    assert all(metric.name != "revenue_per_unit" for metric in mixed.metrics)
+    assert any("64-bit integer accumulator" in caveat for caveat in _metric(mixed, "total_quantity").caveats)
+
+
+@pytest.mark.parametrize("deduplicated", [False, True])
+def test_ratio_accumulator_range_keeps_total_warning_with_compact_sql(deduplicated):
+    repeats = 2 if deduplicated else 1
+    frame = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(repeats)],
+        "line_id": list(range(1, 4 * repeats + 1)),
+        "revenue": [2**62 + order for order in range(4) for _ in range(repeats)],
+        "quantity": list(range(2, 4 * repeats + 2)),
+    })
+    result = inspect(frame)
+    metric = _metric(result, "total_revenue")
+    assert ("GROUP BY order_id" in metric.sql) == deduplicated
+    with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+        _eval_sql(frame, metric.sql)
+    caveat = next(c for c in metric.caveats if "64-bit integer accumulator" in c)
+    for budget in [*range(100, 1601, 100), 8000]:
+        lines = result.to_context(max_chars=budget).splitlines()
+        matching = [line for line in lines if line.startswith("- total_revenue ")]
+        if matching or budget == 8000:
+            assert len(matching) == 1 and caveat in matching[0]
+        if budget == 8000:
+            quantity_line = next(line for line in lines if line.startswith("- total_quantity "))
+            assert "64-bit integer accumulator" not in quantity_line
+    evidence = next(e for e in metric.evidence if e.code == "integer_sum_overflow_risk")
+    assert evidence.details["accumulator_bits"] == 64
 
 
 def test_large_integer_per_entity_averages_avoid_sqlite_sum_overflow():

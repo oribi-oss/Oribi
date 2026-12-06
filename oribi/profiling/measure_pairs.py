@@ -3,10 +3,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-import pandas as pd
-
 from ..models.evidence import Evidence, RelationshipContext
-from .observations import ColumnObservation
+from .observations import AnalysisSession, ColumnObservation
 
 _MAX_SQL_INTEGER = (1 << 63) - 1
 
@@ -51,14 +49,6 @@ def _parse_pair(spec: object, names: set[str], max_grain_columns: int) -> _Count
     return _CountPair(kind, numerator, denominator, numerator_unit, denominator_unit, tuple(partition))
 
 
-def _unique_partition(frame: pd.DataFrame, grain: tuple[str, ...]) -> bool:
-    try:
-        key = frame[list(grain)]
-        return not key.isna().any().any() and not key.duplicated().any()
-    except (TypeError, ValueError, NotImplementedError, AttributeError):
-        return False
-
-
 def _whole_counts(observation: ColumnObservation, rows: int) -> list[int] | None:
     if observation.logical_type != "numeric" or observation.finite_count != rows:
         return None
@@ -75,16 +65,15 @@ def _whole_counts(observation: ColumnObservation, rows: int) -> list[int] | None
 
 
 def declared_measure_relationships(
-    frame: pd.DataFrame,
-    observations: Mapping[str, ColumnObservation],
+    session: AnalysisSession,
     *,
     additive_names: set[str],
     max_rows: int,
     max_pairs: int,
     max_grain_columns: int,
 ) -> tuple[RelationshipContext, ...]:
-    specs = frame.attrs.get("oribi_measure_pairs")
-    rows = len(frame)
+    specs = session.frame.attrs.get("oribi_measure_pairs")
+    rows = len(session.frame)
     if not isinstance(specs, (list, tuple)) or not 2 <= rows <= max_rows:
         return ()
     # Checking only a prefix could miss a conflicting declaration later in the list.
@@ -92,6 +81,7 @@ def declared_measure_relationships(
         return ()
 
     pairs: dict[tuple[str, str, str], _CountPair | None] = {}
+    observations = session.observations
     names = set(observations)
     for spec in specs:
         pair = _parse_pair(spec, names, max_grain_columns)
@@ -99,16 +89,13 @@ def declared_measure_relationships(
             key = (pair.kind, pair.numerator, pair.denominator)
             pairs[key] = pair if pairs.get(key, pair) == pair else None
 
-    partitions: dict[tuple[str, ...], bool] = {}
     relationships = []
     for pair in pairs.values():
         if pair is None:
             continue
         if pair.kind == "count_ratio" and not {pair.numerator, pair.denominator} <= additive_names:
             continue
-        if pair.grain not in partitions:
-            partitions[pair.grain] = _unique_partition(frame, pair.grain)
-        if not partitions[pair.grain]:
+        if not session.has_unique_partition(pair.grain):
             continue
         numerator = _whole_counts(observations[pair.numerator], rows)
         denominator = _whole_counts(observations[pair.denominator], rows)

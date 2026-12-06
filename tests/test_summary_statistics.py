@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from oribi import inspect
+from oribi import ProfileOptions, inspect
 
 
 def _districts():
@@ -79,6 +79,59 @@ def test_declared_disjoint_groups_and_counts_support_a_pooled_mean():
     assert "WEIGHTED MEAN" not in _operations(missing_counts, "mean_income")
 
 
+@pytest.mark.parametrize("partition", [["district", "age_band"], ("district", "age_band")])
+def test_composite_partition_supports_pooling(partition):
+    households = pd.DataFrame({
+        "district": ["A", "A", "A", "B", "B", "B", "B"],
+        "age_band": ["young", "older", "older", "young", "young", "young", "older"],
+        "income": [10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0],
+    })
+    groups = households.groupby(["district", "age_band"], as_index=False).agg(
+        mean_income=("income", "mean"), household_count=("income", "count"),
+    )
+    _declare_mean(groups, partition_by=partition)
+    result = inspect(groups)
+    ops = _operations(result, "mean_income")
+    pooled = ops["WEIGHTED MEAN"]
+    assert pooled.disposition == "recommended"
+    assert ops["SUM"].disposition == "not_applicable"
+    assert all("mean_income" not in metric.columns for metric in result.metrics)
+    evidence = next(e for e in pooled.evidence if e.code == "pooled_mean_inputs")
+    assert evidence.details["partition_by"] == ("district", "age_band")
+    assert evidence.details["group_count"] == 4
+    counts = groups[evidence.details["count_column"]]
+    assert (groups.mean_income * counts).sum() / counts.sum() == pytest.approx(households.income.mean())
+    assert groups.mean_income.mean() != pytest.approx(households.income.mean())
+    for report in (result.to_markdown(), result.to_context(max_chars=20_000)):
+        assert pooled.rationale in report
+    _declare_mean(groups, partition_by="district")
+    assert "WEIGHTED MEAN" not in _operations(inspect(groups), "mean_income")
+
+
+@pytest.mark.parametrize("partition", [
+    [], ["district", "district"], ["district", "missing"], ["district", "household_count"],
+    ["district", "mean_income"], ["district", ["age_band"]],
+])
+def test_malformed_composite_partitions_do_not_enable_pooling(partition):
+    frame = _districts().assign(age_band=["young", "older", "young"])
+    _declare_mean(frame, partition_by=partition)
+    assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+
+@pytest.mark.parametrize(("changes", "options", "can_pool"), [
+    ({}, ProfileOptions(), True),
+    ({"age_band": ["young", "young", "older"]}, ProfileOptions(), False),
+    ({"age_band": ["young", "older", None]}, ProfileOptions(), False),
+    ({}, ProfileOptions(max_exact_rows=2), False),
+    ({}, ProfileOptions(max_key_columns=2), False),
+])
+def test_composite_partitions_must_be_complete_unique_and_within_limits(changes, options, can_pool):
+    frame = _districts().assign(district=["A", "A", "B"], age_band=["young", "older", "young"], wave=1)
+    frame = frame.assign(**changes)
+    _declare_mean(frame, partition_by=["district", "age_band", "wave"])
+    assert ("WEIGHTED MEAN" in _operations(inspect(frame, options=options), "mean_income")) == can_pool
+
+
 @pytest.mark.parametrize("changes", [
     {"count": "visitor_count"}, {"count": "mean_income"}, {"count": "district"},
     {"partition_by": None}, {"partition_by": "household_count"}, {"comparable": False},
@@ -87,6 +140,25 @@ def test_incomplete_or_incompatible_declarations_do_not_enable_pooling(changes):
     frame = _districts()
     _declare_mean(frame, **changes)
     assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+
+@pytest.mark.parametrize("partition", ["district", ["district", "age_band"]])
+@pytest.mark.parametrize("declaration", ["cumulative", "snapshot", "non_additive", "unknown"])
+def test_pooled_means_respect_source_restrictions_on_contributing_counts(partition, declaration):
+    frame = _districts().assign(age_band=["young", "older", "young"])
+    _declare_mean(frame, partition_by=partition)
+    frame.attrs["oribi_measure_additivity"] = {
+        "mean_income": "non_additive", "revenue": declaration, "household_count": [declaration],
+    }
+    assert "WEIGHTED MEAN" in _operations(inspect(frame), "mean_income")
+
+    frame.attrs["oribi_measure_additivity"]["household_count"] = declaration
+    result = inspect(frame)
+    operations = _operations(result, "mean_income")
+    assert "WEIGHTED MEAN" not in operations
+    assert operations["SUM"].disposition == "not_applicable"
+    assert "additivity restriction" in operations["MEAN"].rationale
+    assert "additivity restriction" in result.to_context(max_chars=20_000)
 
 
 def test_distinct_labels_can_still_cover_overlapping_populations():

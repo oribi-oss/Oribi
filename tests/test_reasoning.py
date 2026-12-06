@@ -583,6 +583,31 @@ def test_infinite_measure_values_are_flagged_on_measure_and_total(infinite):
         assert db.execute(f"SELECT {metric.sql} FROM dataset").fetchone()[0] == infinite
 
 
+@pytest.mark.parametrize("infinite", [float("inf"), float("-inf")])
+def test_compact_report_keeps_non_finite_warnings_with_metric_sql(infinite):
+    frame = pd.DataFrame({
+        "order_id": list(range(1, 7)),
+        "revenue": [10.0, 20.0, infinite, 30.0, None, None],
+        "quantity": [1, 2, 3, 4, 5, 6],
+    })
+    context = inspect(frame)
+    names = ("total_revenue", "average_order_value")
+    caveat_by_metric = {
+        metric.name: next(c for c in metric.caveats if "contains non-finite values" in c)
+        for metric in context.metrics if metric.name in names
+    }
+    assert caveat_by_metric.keys() == set(names)
+    for budget in [*range(100, 1601, 100), 8000]:
+        lines = context.to_context(max_chars=budget).splitlines()
+        for name, caveat in caveat_by_metric.items():
+            matching = [line for line in lines if line.startswith(f"- {name} ")]
+            if matching or budget == 8000:
+                assert len(matching) == 1 and caveat in matching[0]
+        if budget == 8000:
+            quantity_line = next(line for line in lines if line.startswith("- total_quantity "))
+            assert "non-finite" not in quantity_line
+
+
 def test_finite_measure_with_nulls_has_no_non_finite_caveat():
     context = inspect(pd.DataFrame({"revenue": [10.0, 20.0, None, 30.0]}))
     column = context.get_column("revenue")
