@@ -262,6 +262,34 @@ def qualify_repeated_measure_aggregations(
     )
 
 
+def qualify_temporal_measure_aggregations(
+    recommendations: tuple[Recommendation, ...],
+    *,
+    observed: Evidence | None,
+    unchecked: tuple[Evidence, ...] = (),
+) -> tuple[Recommendation, ...]:
+    """Qualify row-level SUM recommendations when repeated timestamps keep equal measure values."""
+    if observed is None and not unchecked:
+        return recommendations
+    if observed is not None:
+        rationale = (
+            f"{observed.statement}. Distinct records can have equal values; "
+            "confirm the intended observation grain before summing raw rows."
+        )
+        return tuple(
+            Recommendation("SUM", "caution", rationale, (*rec.evidence, observed, *unchecked))
+            if rec.operation == "SUM" and rec.disposition == "recommended"
+            else rec
+            for rec in recommendations
+        )
+    return tuple(
+        Recommendation("SUM", rec.disposition, rec.rationale, (*rec.evidence, *unchecked))
+        if rec.operation == "SUM" and rec.disposition == "recommended"
+        else rec
+        for rec in recommendations
+    )
+
+
 def dataset_warnings(duplicate_count: int | None, row_count: int) -> tuple[Warning, ...]:
     if duplicate_count:
         return (Warning("duplicate_rows", "medium", "Duplicate rows detected", f"{duplicate_count} fully duplicated rows were observed.", (Evidence("duplicate_count", f"{duplicate_count} duplicate rows across {row_count} total rows", {"duplicate_row_count": duplicate_count, "row_count": row_count}),), "Row counts and entity counts are different measurements; duplicates can inflate aggregations, though repeated rows may be valid depending on data grain.", "Confirm whether repeated rows reflect valid repeated events or redundant data before aggregation."),)

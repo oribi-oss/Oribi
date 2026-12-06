@@ -5,13 +5,11 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from numbers import Integral, Real
-from typing import Any
 
 from ..models.context import ColumnContext
 from ..models.evidence import Evidence, GrainContext, MetricDefinition, RelationshipContext
-from ..profiling.relationships import EntityTemporalMeasureFact, TemporalMeasureFact
+from ..profiling.relationships import TemporalMeasureFact
 from .semantic import column_name_words
 
 _MAX_METRICS = 20
@@ -499,29 +497,24 @@ def _dedup_evidence(m_col: ColumnContext, det_col: ColumnContext, row_count: int
     )
 
 
-def _unchecked_temporal_grain_caveat(m_col: ColumnContext, skip_reason: str) -> str:
-    if skip_reason == "max_exact_rows":
+_UNCHECKED_TEMPORAL_REASONS = {
+    "max_exact_rows": "the dataset exceeds max_exact_rows",
+    "zero_relationship_columns": "max_relationship_columns is 0",
+    "max_relationship_columns": "max_relationship_columns limited the metric-grain scan",
+}
+
+
+def _unchecked_temporal_grain_caveat(measure_name: str, skip_reason: str) -> str:
+    detail = _UNCHECKED_TEMPORAL_REASONS.get(skip_reason)
+    if detail is None:
         return (
-            f"{m_col.name} was not checked for repeated timestamp-grain values because "
-            "the dataset exceeds max_exact_rows; verify observation grain before summing "
-            "across repeated timestamps."
-        )
-    if skip_reason == "zero_relationship_columns":
-        return (
-            f"{m_col.name} was not checked for repeated timestamp-grain values because "
-            "max_relationship_columns is 0; verify observation grain before summing "
-            "across repeated timestamps."
-        )
-    if skip_reason == "max_relationship_columns":
-        return (
-            f"{m_col.name} was not checked for repeated timestamp-grain values because "
-            "max_relationship_columns limited the metric-grain scan; verify observation "
-            "grain before summing across repeated timestamps."
+            f"{measure_name} could not be checked for repeated timestamp-grain values across "
+            "all repeating timestamps due to unsupported timestamp values; verify observation "
+            "grain before summing."
         )
     return (
-        f"{m_col.name} could not be checked for repeated timestamp-grain values across "
-        "all repeating timestamps due to unsupported timestamp values; verify observation "
-        "grain before summing."
+        f"{measure_name} was not checked for repeated timestamp-grain values because "
+        f"{detail}; verify observation grain before summing across repeated timestamps."
     )
 
 
@@ -536,13 +529,12 @@ def _has_dominant_temporal_constancy(fact: TemporalMeasureFact) -> bool:
 
 
 def _select_temporal_ambiguity(
-    m_col: ColumnContext,
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
+    facts: Sequence[TemporalMeasureFact],
     col_by_name: dict[str, ColumnContext],
 ) -> tuple[tuple[TemporalMeasureFact, ColumnContext], ...]:
     matches = [
         (fact, col_by_name[fact.temporal_column])
-        for fact in temporal_repeated_by_measure.get(m_col.name, ())
+        for fact in facts
         if fact.temporal_column in col_by_name and _has_dominant_temporal_constancy(fact)
     ]
     matches.sort(
@@ -575,6 +567,18 @@ def _secondary_temporal_summary(
     return ", ".join(other_parts)
 
 
+def _temporal_fact_details(fact: TemporalMeasureFact, col_name: str) -> dict[str, object]:
+    return {
+        "temporal_column": col_name,
+        "constant_timestamp_count": fact.constant_timestamp_count,
+        "conflicting_timestamp_count": fact.conflicting_timestamp_count,
+        "repeated_timestamp_count": fact.constant_timestamp_count + fact.conflicting_timestamp_count,
+        "paired_count": fact.paired_count,
+        "observed_count": fact.measure_observed_count,
+        "missing_timestamp_count": max(0, fact.measure_observed_count - fact.paired_count),
+    }
+
+
 def _temporal_ambiguity_evidence(
     m_col: ColumnContext,
     matches: Sequence[tuple[TemporalMeasureFact, ColumnContext]],
@@ -589,50 +593,29 @@ def _temporal_ambiguity_evidence(
         else primary_col.statistics.distinct_count
     )
     details: dict[str, object] = {
-        "temporal_column": primary_col.name,
+        **_temporal_fact_details(primary_fact, primary_col.name),
         "temporal_columns": [col.name for _, col in matches],
         "temporal_distinct_count": temporal_distinct,
-        "constant_timestamp_count": primary_fact.constant_timestamp_count,
-        "conflicting_timestamp_count": primary_fact.conflicting_timestamp_count,
-        "repeated_timestamp_count": total_repeated,
-        "paired_count": primary_fact.paired_count,
-        "observed_count": primary_fact.measure_observed_count,
-        "missing_timestamp_count": missing_ts_count,
     }
     if len(matches) > 1:
         details["temporal_column_details"] = [
-            {
-                "temporal_column": col.name,
-                "constant_timestamp_count": fact.constant_timestamp_count,
-                "conflicting_timestamp_count": fact.conflicting_timestamp_count,
-                "repeated_timestamp_count": (
-                    fact.constant_timestamp_count + fact.conflicting_timestamp_count
-                ),
-                "paired_count": fact.paired_count,
-                "observed_count": fact.measure_observed_count,
-                "missing_timestamp_count": max(
-                    0, fact.measure_observed_count - fact.paired_count
-                ),
-            }
-            for fact, col in matches
+            _temporal_fact_details(fact, col.name) for fact, col in matches
         ]
-    ts_unit = "timestamp" if primary_fact.constant_timestamp_count == 1 else "timestamps"
-    statement = (
+    lead = (
         f"{m_col.name} takes one distinct value across "
         f"{primary_fact.constant_timestamp_count:,} of {total_repeated:,} repeated "
         f"{primary_col.name} timestamps ({primary_fact.conflicting_timestamp_count:,} conflicting)"
         if is_partial
-        else f"{m_col.name} takes one distinct value across "
-        f"{primary_fact.constant_timestamp_count:,} repeated {primary_col.name} {ts_unit}"
+        else f"{m_col.name} takes one distinct value per repeated {primary_col.name}"
     )
-    if missing_ts_count > 0:
-        statement += (
-            f" across {primary_fact.paired_count:,} of {primary_fact.measure_observed_count:,} "
-            "observed rows"
-        )
+    coverage = (
+        f" across {primary_fact.paired_count:,} of {primary_fact.measure_observed_count:,} "
+        f"observed rows ({missing_ts_count:,} missing {primary_col.name})"
+        if missing_ts_count > 0
+        else " across observed rows"
+    )
     secondary = _secondary_temporal_summary(matches)
-    if secondary:
-        statement += f"; also on {secondary}"
+    statement = f"{lead}{coverage}" + (f"; also on {secondary}" if secondary else "")
     return Evidence(
         "measure_partially_constant_per_temporal" if is_partial else "measure_constant_per_temporal",
         statement,
@@ -640,32 +623,10 @@ def _temporal_ambiguity_evidence(
     )
 
 
-def _temporal_ambiguity_caveat(
-    m_col: ColumnContext,
-    matches: Sequence[tuple[TemporalMeasureFact, ColumnContext]],
-) -> str:
-    primary_fact, primary_col = matches[0]
-    total_repeated = primary_fact.constant_timestamp_count + primary_fact.conflicting_timestamp_count
-    if primary_fact.conflicting_timestamp_count > 0:
-        lead = (
-            f"{m_col.name} takes one distinct value across "
-            f"{primary_fact.constant_timestamp_count:,} of {total_repeated:,} "
-            f"repeated {primary_col.name} timestamps"
-        )
-    else:
-        lead = f"{m_col.name} takes one distinct value per repeated {primary_col.name}"
-    missing_ts_count = max(0, primary_fact.measure_observed_count - primary_fact.paired_count)
-    coverage_clause = (
-        f" across {primary_fact.paired_count:,} of {primary_fact.measure_observed_count:,} "
-        f"observed rows ({missing_ts_count:,} missing {primary_col.name})"
-        if missing_ts_count > 0
-        else " across observed rows"
-    )
-    secondary = _secondary_temporal_summary(matches)
-    other_clause = f"; also repeated with equal values on {secondary}" if secondary else ""
+def _temporal_ambiguity_caveat(evidence: Evidence, primary_col_name: str) -> str:
     return (
-        f"{lead}{coverage_clause}{other_clause}; "
-        f"SQL sums rows as-is, which may either double-count repeated {primary_col.name}-grain "
+        f"{evidence.statement}; "
+        f"SQL sums rows as-is, which may either double-count repeated {primary_col_name}-grain "
         "measurements or sum independent observations with equal values—confirm the intended "
         "observation grain before summing."
     )
@@ -673,18 +634,19 @@ def _temporal_ambiguity_caveat(
 
 def _temporal_measure_warnings(
     m_col: ColumnContext,
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
-    unverified_temporal_measures: Mapping[str, Sequence[str]],
+    facts: Sequence[TemporalMeasureFact],
+    skip_reasons: Sequence[str],
     col_by_name: dict[str, ColumnContext],
 ) -> tuple[tuple[Evidence, ...], tuple[str, ...]]:
     evidence: list[Evidence] = []
     caveats: list[str] = []
-    matches = _select_temporal_ambiguity(m_col, temporal_repeated_by_measure, col_by_name)
+    matches = _select_temporal_ambiguity(facts, col_by_name)
     if matches:
-        evidence.append(_temporal_ambiguity_evidence(m_col, matches))
-        caveats.append(_temporal_ambiguity_caveat(m_col, matches))
-    for skip_reason in unverified_temporal_measures.get(m_col.name, ()):
-        caveats.append(_unchecked_temporal_grain_caveat(m_col, skip_reason))
+        ev = _temporal_ambiguity_evidence(m_col, matches)
+        evidence.append(ev)
+        caveats.append(_temporal_ambiguity_caveat(ev, matches[0][1].name))
+    for skip_reason in skip_reasons:
+        caveats.append(_unchecked_temporal_grain_caveat(m_col.name, skip_reason))
     return tuple(evidence), tuple(caveats)
 
 
@@ -906,8 +868,8 @@ def _infer_measure_totals(
     grain_cols: set[str],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
-    unverified_temporal_measures: Mapping[str, Sequence[str]],
+    temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
+    unverified_temporal_by_key: Mapping[tuple[str | None, str], Sequence[str]],
     grain_is_unknown: bool,
     row_count: int,
     has_duplicate_rows: bool,
@@ -980,8 +942,8 @@ def _infer_measure_totals(
                 caveats = _merge_caveats(caveats, _unchecked_grain_caveat(m_col, skip_reason))
             temporal_evidence, temporal_caveats = _temporal_measure_warnings(
                 m_col,
-                temporal_repeated_by_measure,
-                unverified_temporal_measures,
+                temporal_repeated_by_key.get((None, m_col.name), ()),
+                unverified_temporal_by_key.get((None, m_col.name), ()),
                 col_by_name,
             )
             evidence_list.extend(temporal_evidence)
@@ -1034,10 +996,8 @@ def _infer_measure_per_entity(
     constant_measures: frozenset[tuple[str, str]],
     entity_determinants: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
-    unverified_temporal_measures: Mapping[str, Sequence[str]],
-    entity_temporal_repeated_by_pair: Mapping[tuple[str, str], Sequence[TemporalMeasureFact]],
-    entity_unverified_temporal: Mapping[tuple[str, str], Sequence[str]],
+    temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
+    unverified_temporal_by_key: Mapping[tuple[str | None, str], Sequence[str]],
     entities_without_measure: Mapping[tuple[str, str], int],
     row_count: int,
     has_duplicate_rows: bool,
@@ -1228,22 +1188,13 @@ def _infer_measure_per_entity(
                 skip_reason = unverified_measures.get(m_col.name)
                 if skip_reason is not None:
                     per_entity_caveats.append(_unchecked_grain_caveat(m_col, skip_reason))
-                if id_col.statistics.missing_count > 0:
-                    entity_facts = entity_temporal_repeated_by_pair.get((id_col.name, m_col.name), ())
-                    entity_skips = entity_unverified_temporal.get((id_col.name, m_col.name), ())
-                    temporal_evidence, temporal_caveats = _temporal_measure_warnings(
-                        m_col,
-                        {m_col.name: entity_facts} if entity_facts else {},
-                        {m_col.name: entity_skips} if entity_skips else {},
-                        col_by_name,
-                    )
-                else:
-                    temporal_evidence, temporal_caveats = _temporal_measure_warnings(
-                        m_col,
-                        temporal_repeated_by_measure,
-                        unverified_temporal_measures,
-                        col_by_name,
-                    )
+                scope_key = (id_col.name if id_col.statistics.missing_count > 0 else None, m_col.name)
+                temporal_evidence, temporal_caveats = _temporal_measure_warnings(
+                    m_col,
+                    temporal_repeated_by_key.get(scope_key, ()),
+                    unverified_temporal_by_key.get(scope_key, ()),
+                    col_by_name,
+                )
                 evidence.extend(temporal_evidence)
                 per_entity_caveats.extend(temporal_caveats)
                 caveats = _merge_caveats(base_caveats, *per_entity_caveats)
@@ -1456,8 +1407,8 @@ def _build_measure_ratio(
     grain_cols: set[str],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
-    unverified_temporal_measures: Mapping[str, Sequence[str]],
+    temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
+    unverified_temporal_by_key: Mapping[tuple[str | None, str], Sequence[str]],
     row_count: int,
     has_duplicate_rows: bool,
     paired_row_count: int | None,
@@ -1513,8 +1464,8 @@ def _build_measure_ratio(
         for m_col in (numerator, denominator):
             t_ev, t_cav = _temporal_measure_warnings(
                 m_col,
-                temporal_repeated_by_measure,
-                unverified_temporal_measures,
+                temporal_repeated_by_key.get((None, m_col.name), ()),
+                unverified_temporal_by_key.get((None, m_col.name), ()),
                 col_by_name,
             )
             evidence_list.extend(t_ev)
@@ -1574,8 +1525,8 @@ def _build_measure_ratio(
                 extra_caveats.append(_unchecked_grain_caveat(numerator, num_skip))
             t_ev, t_cav = _temporal_measure_warnings(
                 numerator,
-                temporal_repeated_by_measure,
-                unverified_temporal_measures,
+                temporal_repeated_by_key.get((None, numerator.name), ()),
+                unverified_temporal_by_key.get((None, numerator.name), ()),
                 col_by_name,
             )
             evidence_list.extend(t_ev)
@@ -1597,8 +1548,8 @@ def _build_measure_ratio(
                 extra_caveats.append(_unchecked_grain_caveat(denominator, den_skip))
             t_ev, t_cav = _temporal_measure_warnings(
                 denominator,
-                temporal_repeated_by_measure,
-                unverified_temporal_measures,
+                temporal_repeated_by_key.get((None, denominator.name), ()),
+                unverified_temporal_by_key.get((None, denominator.name), ()),
                 col_by_name,
             )
             evidence_list.extend(t_ev)
@@ -1634,8 +1585,8 @@ def _infer_measure_ratios(
     grain_cols: set[str],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
-    temporal_repeated_by_measure: Mapping[str, Sequence[TemporalMeasureFact]],
-    unverified_temporal_measures: Mapping[str, Sequence[str]],
+    temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
+    unverified_temporal_by_key: Mapping[tuple[str | None, str], Sequence[str]],
     row_count: int,
     has_duplicate_rows: bool,
     paired_row_counts: Mapping[frozenset[str], int],
@@ -1680,8 +1631,8 @@ def _infer_measure_ratios(
                 grain_cols=grain_cols,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
-                temporal_repeated_by_measure=temporal_repeated_by_measure,
-                unverified_temporal_measures=unverified_temporal_measures,
+                temporal_repeated_by_key=temporal_repeated_by_key,
+                unverified_temporal_by_key=unverified_temporal_by_key,
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((prof_col.name, rev_col.name))),
@@ -1713,8 +1664,8 @@ def _infer_measure_ratios(
                 grain_cols=grain_cols,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
-                temporal_repeated_by_measure=temporal_repeated_by_measure,
-                unverified_temporal_measures=unverified_temporal_measures,
+                temporal_repeated_by_key=temporal_repeated_by_key,
+                unverified_temporal_by_key=unverified_temporal_by_key,
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((rev_col.name, qty_col.name))),
@@ -1760,55 +1711,6 @@ def _declared_count_ratios(
     return results
 
 
-def _add_temporal_skip_reason(
-    mapping: dict[Any, list[str]],
-    key: Any,
-    reason: str,
-) -> None:
-    reasons = mapping.setdefault(key, [])
-    if reason not in reasons:
-        reasons.append(reason)
-
-
-def _resolve_entity_grain_maps(
-    identifiers: Sequence[ColumnContext],
-    additive_measures: Sequence[ColumnContext],
-    relationships: Sequence[RelationshipContext],
-    row_count: int,
-    entity_constant_measures: frozenset[tuple[str, str]],
-    entity_determinants: frozenset[tuple[str, str]],
-) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]]]:
-    id_names = {col.name for col in identifiers}
-    repeating_id_names = {
-        col.name
-        for col in identifiers
-        if col.statistics.distinct_count < _observed_count(col, row_count)
-    }
-    measure_names = {col.name for col in additive_measures}
-    effective_constant_measures = set(entity_constant_measures)
-    effective_determinants = set(entity_determinants)
-    for rel in relationships:
-        if (
-            rel.kind == "functional_dependency"
-            and rel.coverage == 1.0
-            and rel.violation_count == 0
-            and rel.missing_pair_count == 0
-        ):
-            if rel.source_column in repeating_id_names and rel.target_column in measure_names:
-                effective_constant_measures.add((rel.source_column, rel.target_column))
-            if rel.source_column in id_names and rel.target_column in id_names:
-                effective_determinants.add((rel.source_column, rel.target_column))
-        elif (
-            rel.kind == "one_to_many"
-            and rel.coverage == 1.0
-            and rel.missing_pair_count == 0
-            and rel.source_column in id_names
-            and rel.target_column in id_names
-        ):
-            effective_determinants.add((rel.target_column, rel.source_column))
-    return frozenset(effective_constant_measures), frozenset(effective_determinants)
-
-
 def _resolve_temporal_grain_inputs(
     columns: Sequence[ColumnContext],
     identifiers: Sequence[ColumnContext],
@@ -1817,171 +1719,48 @@ def _resolve_temporal_grain_inputs(
     *,
     metric_grain_skip_reason: str | None,
     temporal_repeated_measures: Sequence[TemporalMeasureFact],
-    unchecked_temporal_measures: Sequence[tuple[str, str]],
-    entity_temporal_repeated_measures: Sequence[EntityTemporalMeasureFact],
-    entity_unchecked_temporal_measures: Sequence[tuple[str, str, str]],
+    unchecked_temporal_measures: Sequence[tuple[str | None, str, str]],
     has_unsupported_repeating_temporal: bool,
 ) -> tuple[
-    dict[str, list[TemporalMeasureFact]],
-    dict[str, list[str]],
-    dict[tuple[str, str], list[TemporalMeasureFact]],
-    dict[tuple[str, str], list[str]],
+    dict[tuple[str | None, str], list[TemporalMeasureFact]],
+    dict[tuple[str | None, str], list[str]],
 ]:
-    repeating_temporal_names = {
-        col.name
-        for col in columns
-        if col.semantic.role == "temporal"
-        and col.statistics.distinct_count >= 1
-        and col.statistics.distinct_count < _observed_count(col, row_count)
-    }
-    unverified_temporal_measures: dict[str, list[str]] = {}
-    for measure_name, reason in unchecked_temporal_measures:
-        _add_temporal_skip_reason(unverified_temporal_measures, measure_name, reason)
-
-    has_repeating_temporals = bool(repeating_temporal_names) or has_unsupported_repeating_temporal
-    if metric_grain_skip_reason is not None and has_repeating_temporals:
-        for col in additive_measures:
-            _add_temporal_skip_reason(unverified_temporal_measures, col.name, metric_grain_skip_reason)
-    if has_unsupported_repeating_temporal:
-        for col in additive_measures:
-            _add_temporal_skip_reason(unverified_temporal_measures, col.name, "unsupported")
-
-    temporal_repeated_by_measure: dict[str, list[TemporalMeasureFact]] = {}
+    repeated_by_key: dict[tuple[str | None, str], list[TemporalMeasureFact]] = {}
     for fact in temporal_repeated_measures:
-        temporal_repeated_by_measure.setdefault(fact.measure_column, []).append(fact)
+        repeated_by_key.setdefault((fact.entity_column, fact.measure_column), []).append(fact)
 
-    entity_temporal_repeated_by_pair: dict[tuple[str, str], list[TemporalMeasureFact]] = {}
-    for ef in entity_temporal_repeated_measures:
-        entity_temporal_repeated_by_pair.setdefault(
-            (ef.entity_column, ef.measure_column), []
-        ).append(
-            TemporalMeasureFact(
-                temporal_column=ef.temporal_column,
-                measure_column=ef.measure_column,
-                paired_count=ef.paired_count,
-                measure_observed_count=ef.measure_observed_count,
-                constant_timestamp_count=ef.constant_timestamp_count,
-                conflicting_timestamp_count=ef.conflicting_timestamp_count,
-                temporal_distinct_count=ef.temporal_distinct_count,
-            )
-        )
-    entity_unverified_temporal: dict[tuple[str, str], list[str]] = {}
-    for entity, measure, reason in entity_unchecked_temporal_measures:
-        _add_temporal_skip_reason(entity_unverified_temporal, (entity, measure), reason)
-    if metric_grain_skip_reason is not None and has_repeating_temporals:
-        for id_col in identifiers:
-            if id_col.statistics.missing_count > 0:
-                for col in additive_measures:
-                    _add_temporal_skip_reason(
-                        entity_unverified_temporal, (id_col.name, col.name), metric_grain_skip_reason
-                    )
-    if has_unsupported_repeating_temporal:
-        for id_col in identifiers:
-            if id_col.statistics.missing_count > 0:
-                for col in additive_measures:
-                    _add_temporal_skip_reason(entity_unverified_temporal, (id_col.name, col.name), "unsupported")
+    unverified_by_key: dict[tuple[str | None, str], list[str]] = {}
+    for entity_col, measure_name, reason in unchecked_temporal_measures:
+        reasons = unverified_by_key.setdefault((entity_col, measure_name), [])
+        if reason not in reasons:
+            reasons.append(reason)
 
-    return (
-        temporal_repeated_by_measure,
-        unverified_temporal_measures,
-        entity_temporal_repeated_by_pair,
-        entity_unverified_temporal,
+    has_repeating_temporals = has_unsupported_repeating_temporal or any(
+        col.semantic.role == "temporal"
+        and 1 <= col.statistics.distinct_count < _observed_count(col, row_count)
+        for col in columns
     )
+    if (metric_grain_skip_reason is not None and has_repeating_temporals) or has_unsupported_repeating_temporal:
+        targets: list[str | None] = [
+            None,
+            *(id_col.name for id_col in identifiers if id_col.statistics.missing_count > 0),
+        ]
+        extra_reasons: list[str] = []
+        if metric_grain_skip_reason is not None and has_repeating_temporals:
+            extra_reasons.append(metric_grain_skip_reason)
+        if has_unsupported_repeating_temporal:
+            extra_reasons.append("unsupported")
+        for target in targets:
+            for col in additive_measures:
+                reasons = unverified_by_key.setdefault((target, col.name), [])
+                for reason in extra_reasons:
+                    if reason not in reasons:
+                        reasons.append(reason)
+
+    return repeated_by_key, unverified_by_key
 
 
-def annotate_temporal_sum_recommendations(
-    all_columns: Sequence[ColumnContext],
-    exact_columns: Sequence[ColumnContext],
-    *,
-    grain: GrainContext | None = None,
-    relationships: tuple[RelationshipContext, ...] = (),
-    row_count: int = 0,
-    entity_constant_measures: frozenset[tuple[str, str]] = frozenset(),
-    entity_determinants: frozenset[tuple[str, str]] = frozenset(),
-    metric_grain_skip_reason: str | None = None,
-    temporal_repeated_measures: Sequence[TemporalMeasureFact] = (),
-    unchecked_temporal_measures: Sequence[tuple[str, str]] = (),
-    has_unsupported_repeating_temporal: bool = False,
-) -> tuple[ColumnContext, ...]:
-    """Attach temporal grain ambiguity/skip evidence onto column-level SUM recommendations."""
-    if row_count <= 0 or not exact_columns:
-        return tuple(all_columns)
-    col_by_name = {col.name: col for col in exact_columns}
-    grain_cols = set(grain.columns) if grain and grain.status == "estimated" else set()
-    identifiers = [
-        col
-        for col in exact_columns
-        if col.semantic.role == "identifier"
-        and col.statistics.distinct_count >= 2
-        and _observed_count(col, row_count) > 0
-    ]
-    additive_measures = [
-        col for col in exact_columns if is_additive_measure(col) and _observed_count(col, row_count) > 0
-    ]
-    if not additive_measures:
-        return tuple(all_columns)
-    frozen_constant_measures, _ = _resolve_entity_grain_maps(
-        identifiers,
-        additive_measures,
-        relationships,
-        row_count,
-        entity_constant_measures,
-        entity_determinants,
-    )
-    temporal_repeated_by_measure, unverified_temporal_measures, _, _ = _resolve_temporal_grain_inputs(
-        exact_columns,
-        identifiers,
-        additive_measures,
-        row_count,
-        metric_grain_skip_reason=metric_grain_skip_reason,
-        temporal_repeated_measures=temporal_repeated_measures,
-        unchecked_temporal_measures=unchecked_temporal_measures,
-        entity_temporal_repeated_measures=(),
-        entity_unchecked_temporal_measures=(),
-        has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
-    )
-    if not temporal_repeated_by_measure and not unverified_temporal_measures:
-        return tuple(all_columns)
-
-    active_by_name = {col.name: col for col in additive_measures}
-    updated: list[ColumnContext] = []
-    for col in all_columns:
-        m_col = active_by_name.get(col.name)
-        if m_col is None or (
-            _pick_measure_determinant(
-                m_col, frozen_constant_measures, col_by_name, grain_cols=grain_cols
-            )
-            is not None
-        ):
-            updated.append(col)
-            continue
-        matches = _select_temporal_ambiguity(m_col, temporal_repeated_by_measure, col_by_name)
-        skip_reasons = unverified_temporal_measures.get(m_col.name, ())
-        if not matches and not skip_reasons:
-            updated.append(col)
-            continue
-        extra_evidence: list[Evidence] = []
-        if matches:
-            extra_evidence.append(_temporal_ambiguity_evidence(m_col, matches))
-        for skip_reason in skip_reasons:
-            extra_evidence.append(
-                Evidence(
-                    "temporal_grain_unchecked",
-                    _unchecked_temporal_grain_caveat(m_col, skip_reason),
-                    {"reason": skip_reason},
-                )
-            )
-        new_recs = tuple(
-            replace(rec, evidence=(*rec.evidence, *extra_evidence))
-            if rec.operation == "SUM" and rec.disposition == "recommended"
-            else rec
-            for rec in col.recommendations
-        )
-        updated.append(replace(col, recommendations=new_recs))
-    return tuple(updated)
-
-
-def infer_metrics(
+def _infer_metrics_with_temporal_qualifications(
     columns: Sequence[ColumnContext],
     *,
     grain: GrainContext | None = None,
@@ -1999,18 +1778,12 @@ def infer_metrics(
     entities_without_measure: Sequence[tuple[str, str, int]] = (),
     verified_int64_sums: frozenset[str] = frozenset(),
     temporal_repeated_measures: Sequence[TemporalMeasureFact] = (),
-    unchecked_temporal_measures: Sequence[tuple[str, str]] = (),
-    entity_temporal_repeated_measures: Sequence[EntityTemporalMeasureFact] = (),
-    entity_unchecked_temporal_measures: Sequence[tuple[str, str, str]] = (),
+    unchecked_temporal_measures: Sequence[tuple[str | None, str, str]] = (),
     has_unsupported_repeating_temporal: bool = False,
-) -> tuple[MetricDefinition, ...]:
-    """Infer conservative, evidence-backed analytical metric definitions.
-
-    Metrics are derived strictly from already-computed column roles,
-    recommendations, cardinality, grain, and within-frame relationships.
-    """
+) -> tuple[tuple[MetricDefinition, ...], dict[str, tuple[Evidence | None, tuple[Evidence, ...]]]]:
+    """Infer metrics and matching column-level SUM temporal grain qualifications."""
     if row_count <= 0 or not columns:
-        return ()
+        return (), {}
 
     col_by_name = {col.name: col for col in columns}
     grain_cols = set(grain.columns) if grain and grain.status == "estimated" else set()
@@ -2037,7 +1810,7 @@ def infer_metrics(
         col for col in columns if is_additive_measure(col) and _observed_count(col, row_count) > 0
     ]
     if not identifiers and not additive_measures:
-        return ()
+        return (), {}
 
     id_names = {col.name for col in identifiers}
     repeating_id_names = {
@@ -2045,15 +1818,32 @@ def infer_metrics(
         for col in identifiers
         if col.statistics.distinct_count < _observed_count(col, row_count)
     }
+    measure_names = {col.name for col in additive_measures}
     unknown_grain = grain is None or grain.status == "undetermined"
-    frozen_constant_measures, frozen_determinants = _resolve_entity_grain_maps(
-        identifiers,
-        additive_measures,
-        relationships,
-        row_count,
-        entity_constant_measures,
-        entity_determinants,
-    )
+    effective_constant_measures = set(entity_constant_measures)
+    effective_determinants = set(entity_determinants)
+    for rel in relationships:
+        if (
+            rel.kind == "functional_dependency"
+            and rel.coverage == 1.0
+            and rel.violation_count == 0
+            and rel.missing_pair_count == 0
+        ):
+            if rel.source_column in repeating_id_names and rel.target_column in measure_names:
+                effective_constant_measures.add((rel.source_column, rel.target_column))
+            if rel.source_column in id_names and rel.target_column in id_names:
+                effective_determinants.add((rel.source_column, rel.target_column))
+        elif (
+            rel.kind == "one_to_many"
+            and rel.coverage == 1.0
+            and rel.missing_pair_count == 0
+            and rel.source_column in id_names
+            and rel.target_column in id_names
+        ):
+            effective_determinants.add((rel.target_column, rel.source_column))
+
+    frozen_constant_measures = frozenset(effective_constant_measures)
+    frozen_determinants = frozenset(effective_determinants)
     fully_covered_measures = {measure for _, measure in frozen_constant_measures}
     ambiguous_measures = partially_covered_measures - fully_covered_measures
     additive_measures = [col for col in additive_measures if col.name not in ambiguous_measures]
@@ -2066,12 +1856,7 @@ def infer_metrics(
         for col in additive_measures:
             unverified_measures.setdefault(col.name, "unsupported")
 
-    (
-        temporal_repeated_by_measure,
-        unverified_temporal_measures,
-        entity_temporal_repeated_by_pair,
-        entity_unverified_temporal,
-    ) = _resolve_temporal_grain_inputs(
+    temporal_repeated_by_key, unverified_temporal_by_key = _resolve_temporal_grain_inputs(
         columns,
         identifiers,
         additive_measures,
@@ -2079,10 +1864,32 @@ def infer_metrics(
         metric_grain_skip_reason=metric_grain_skip_reason,
         temporal_repeated_measures=temporal_repeated_measures,
         unchecked_temporal_measures=unchecked_temporal_measures,
-        entity_temporal_repeated_measures=entity_temporal_repeated_measures,
-        entity_unchecked_temporal_measures=entity_unchecked_temporal_measures,
         has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
     )
+    temporal_qualifications: dict[str, tuple[Evidence | None, tuple[Evidence, ...]]] = {}
+    if temporal_repeated_by_key or unverified_temporal_by_key:
+        for m_col in additive_measures:
+            if (
+                _pick_measure_determinant(
+                    m_col, frozen_constant_measures, col_by_name, grain_cols=grain_cols
+                )
+                is not None
+            ):
+                continue
+            matches = _select_temporal_ambiguity(
+                temporal_repeated_by_key.get((None, m_col.name), ()), col_by_name
+            )
+            observed = _temporal_ambiguity_evidence(m_col, matches) if matches else None
+            unchecked = tuple(
+                Evidence(
+                    "temporal_grain_unchecked",
+                    _unchecked_temporal_grain_caveat(m_col.name, reason),
+                    {"reason": reason},
+                )
+                for reason in unverified_temporal_by_key.get((None, m_col.name), ())
+            )
+            if observed is not None or unchecked:
+                temporal_qualifications[m_col.name] = (observed, unchecked)
 
     declared_ratios = _declared_count_ratios(
         relationships, additive_measures, frozen_constant_measures,
@@ -2104,8 +1911,8 @@ def infer_metrics(
             grain_cols=grain_cols,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
-            temporal_repeated_by_measure=temporal_repeated_by_measure,
-            unverified_temporal_measures=unverified_temporal_measures,
+            temporal_repeated_by_key=temporal_repeated_by_key,
+            unverified_temporal_by_key=unverified_temporal_by_key,
             grain_is_unknown=unknown_grain,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
@@ -2121,10 +1928,8 @@ def infer_metrics(
             constant_measures=frozen_constant_measures,
             entity_determinants=frozen_determinants,
             unverified_measures=unverified_measures,
-            temporal_repeated_by_measure=temporal_repeated_by_measure,
-            unverified_temporal_measures=unverified_temporal_measures,
-            entity_temporal_repeated_by_pair=entity_temporal_repeated_by_pair,
-            entity_unverified_temporal=entity_unverified_temporal,
+            temporal_repeated_by_key=temporal_repeated_by_key,
+            unverified_temporal_by_key=unverified_temporal_by_key,
             entities_without_measure={
                 (entity, measure): count for entity, measure, count in entities_without_measure
             },
@@ -2145,8 +1950,8 @@ def infer_metrics(
             grain_cols=grain_cols,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
-            temporal_repeated_by_measure=temporal_repeated_by_measure,
-            unverified_temporal_measures=unverified_temporal_measures,
+            temporal_repeated_by_key=temporal_repeated_by_key,
+            unverified_temporal_by_key=unverified_temporal_by_key,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
             paired_row_counts={frozenset((left, right)): count for left, right, count in measure_pair_counts},
@@ -2154,7 +1959,7 @@ def infer_metrics(
         ) if candidate[1].columns[:2] not in declared_pairs),
     ]
     if not candidates:
-        return ()
+        return (), temporal_qualifications
 
     candidates.sort(key=lambda item: (item[0][0], item[0][1], item[0][2], item[1].columns))
     selected = [metric for _, metric in candidates[:_MAX_METRICS]]
@@ -2177,4 +1982,53 @@ def infer_metrics(
                 caveats=metric.caveats,
             )
         finalized.append(metric)
-    return tuple(finalized)
+    return tuple(finalized), temporal_qualifications
+
+
+def infer_metrics(
+    columns: Sequence[ColumnContext],
+    *,
+    grain: GrainContext | None = None,
+    relationships: tuple[RelationshipContext, ...] = (),
+    row_count: int = 0,
+    has_duplicate_rows: bool = False,
+    entity_constant_measures: frozenset[tuple[str, str]] = frozenset(),
+    entity_determinants: frozenset[tuple[str, str]] = frozenset(),
+    multi_parent_pairs: frozenset[tuple[str, str]] = frozenset(),
+    partially_covered_measures: frozenset[str] = frozenset(),
+    metric_grain_skip_reason: str | None = None,
+    unchecked_measures: Sequence[tuple[str, str]] = (),
+    has_unsupported_repeating_id: bool = False,
+    measure_pair_counts: Sequence[tuple[str, str, int]] = (),
+    entities_without_measure: Sequence[tuple[str, str, int]] = (),
+    verified_int64_sums: frozenset[str] = frozenset(),
+    temporal_repeated_measures: Sequence[TemporalMeasureFact] = (),
+    unchecked_temporal_measures: Sequence[tuple[str | None, str, str]] = (),
+    has_unsupported_repeating_temporal: bool = False,
+) -> tuple[MetricDefinition, ...]:
+    """Infer conservative, evidence-backed analytical metric definitions.
+
+    Metrics are derived strictly from already-computed column roles,
+    recommendations, cardinality, grain, and within-frame relationships.
+    """
+    metrics, _ = _infer_metrics_with_temporal_qualifications(
+        columns,
+        grain=grain,
+        relationships=relationships,
+        row_count=row_count,
+        has_duplicate_rows=has_duplicate_rows,
+        entity_constant_measures=entity_constant_measures,
+        entity_determinants=entity_determinants,
+        multi_parent_pairs=multi_parent_pairs,
+        partially_covered_measures=partially_covered_measures,
+        metric_grain_skip_reason=metric_grain_skip_reason,
+        unchecked_measures=unchecked_measures,
+        has_unsupported_repeating_id=has_unsupported_repeating_id,
+        measure_pair_counts=measure_pair_counts,
+        entities_without_measure=entities_without_measure,
+        verified_int64_sums=verified_int64_sums,
+        temporal_repeated_measures=temporal_repeated_measures,
+        unchecked_temporal_measures=unchecked_temporal_measures,
+        has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
+    )
+    return metrics

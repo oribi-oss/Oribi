@@ -2,9 +2,9 @@
 
 from collections.abc import Iterable
 
-from ..models.evidence import Evidence, Recommendation
+from ..models.evidence import Recommendation
 
-_UNCHECKED_REASON_NOTES = {
+_UNCHECKED_TEMPORAL_NOTES = {
     "max_exact_rows": "repeated timestamps unchecked (max_exact_rows)—verify grain",
     "zero_relationship_columns": "repeated timestamps unchecked (max_relationship_columns=0)—verify grain",
     "max_relationship_columns": "repeated timestamps unchecked (max_relationship_columns)—verify grain",
@@ -12,58 +12,38 @@ _UNCHECKED_REASON_NOTES = {
 }
 
 
-def format_temporal_evidence_condition(ev: Evidence) -> str | None:
-    """Format a compact, accurate temporal-grain condition from an Evidence record."""
-    if ev.code in {"measure_constant_per_temporal", "measure_partially_constant_per_temporal"}:
-        t_col = ev.details.get("temporal_column", "timestamp")
-        note = (
-            f"equal values on some repeated {t_col}"
-            if ev.code == "measure_partially_constant_per_temporal"
-            else f"equal values per repeated {t_col}"
-        )
-        if ev.details.get("missing_timestamp_count", 0) > 0:
-            note += f" ({ev.details['paired_count']:,}/{ev.details['observed_count']:,} rows)"
-        col_details = ev.details.get("temporal_column_details", ())
-        if len(col_details) > 1:
-            sec_parts: list[str] = []
-            for sec in col_details[1:]:
-                sec_bits: list[str] = []
-                if sec.get("conflicting_timestamp_count", 0) > 0:
-                    sec_bits.append(
-                        f"{sec['constant_timestamp_count']:,}/{sec['repeated_timestamp_count']:,} repeated"
-                    )
-                if sec.get("missing_timestamp_count", 0) > 0:
-                    sec_bits.append(f"{sec['paired_count']:,}/{sec['observed_count']:,} rows")
-                elif not sec_bits:
-                    sec_bits.append("observed rows")
-                sec_parts.append(f"{sec['temporal_column']} ({', '.join(sec_bits)})")
-            note += f"; also {', '.join(sec_parts)}"
-        return f"{note}—confirm grain"
-    if ev.code == "temporal_grain_unchecked":
-        reason = ev.details.get("reason")
-        if isinstance(reason, str) and reason in _UNCHECKED_REASON_NOTES:
-            return _UNCHECKED_REASON_NOTES[reason]
-        return "repeated timestamps unchecked—verify grain"
-    return None
+def _append_unchecked_temporal_notes(conditions: list[str], rec: Recommendation) -> None:
+    if rec.operation != "SUM":
+        return
+    for ev in rec.evidence:
+        if ev.code == "temporal_grain_unchecked":
+            note = _UNCHECKED_TEMPORAL_NOTES.get(
+                str(ev.details.get("reason", "")),
+                "repeated timestamps unchecked—verify grain",
+            )
+            if note not in conditions:
+                conditions.append(note)
 
 
 def aggregation_conditions(recommendations: Iterable[Recommendation], role: str) -> str:
-    conditions = []
+    conditions: list[str] = []
     for rec in recommendations:
         if any(e.code in {
-            "summary_statistic", "declared_measure_additivity", "observed_repeated_measure_grain",
+            "summary_statistic",
+            "declared_measure_additivity",
+            "observed_repeated_measure_grain",
+            "measure_constant_per_temporal",
+            "measure_partially_constant_per_temporal",
         } for e in rec.evidence):
             conditions.append(rec.rationale)
+            _append_unchecked_temporal_notes(conditions, rec)
             continue
         balance_snapshot = any(e.code == "name_balance_snapshot_hint" for e in rec.evidence)
         if any(e.code == "observed_running_total" for e in rec.evidence):
             conditions.append(rec.rationale)
         elif rec.operation == "SUM" and role == "measure":
             conditions.append("SUM across entities only at a common as-of time" if balance_snapshot else "SUM only for additive quantities")
-            for ev in rec.evidence:
-                note = format_temporal_evidence_condition(ev)
-                if note is not None and note not in conditions:
-                    conditions.append(note)
+            _append_unchecked_temporal_notes(conditions, rec)
         elif rec.operation == "MEAN" and role == "measure":
             if balance_snapshot:
                 conditions.append("check snapshot intervals and time weighting before averaging")

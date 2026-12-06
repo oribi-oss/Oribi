@@ -24,12 +24,16 @@ from .profiling.relationships import (
 from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
 from .reasoning.metrics import (
-    annotate_temporal_sum_recommendations,
-    infer_metrics,
+    _infer_metrics_with_temporal_qualifications,
     is_additive_measure,
 )
 from .reasoning.numeric_semantic import infer_numeric_types
-from .reasoning.rules import dataset_warnings, qualify_repeated_measure_aggregations, reason_column
+from .reasoning.rules import (
+    dataset_warnings,
+    qualify_repeated_measure_aggregations,
+    qualify_temporal_measure_aggregations,
+    reason_column,
+)
 from .reasoning.semantic import column_name_words, has_explicit_identifier_name, infer_semantic
 from .reasoning.summaries import summary_recommendations
 
@@ -380,7 +384,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
             ),
             max_grain_columns=options.max_key_columns,
         )
-    metrics = infer_metrics(
+    metrics, temporal_qualifications = _infer_metrics_with_temporal_qualifications(
         metric_columns,
         grain=grain,
         relationships=relationships,
@@ -398,8 +402,6 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         has_unsupported_repeating_id=has_unsupported_repeating_id,
         temporal_repeated_measures=grain_facts.temporal_repeated_measures,
         unchecked_temporal_measures=grain_facts.unchecked_temporal_measures,
-        entity_temporal_repeated_measures=grain_facts.entity_temporal_repeated_measures,
-        entity_unchecked_temporal_measures=grain_facts.entity_unchecked_temporal_measures,
         has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
     )
     entities_by_measure: dict[str, list[str]] = defaultdict(list)
@@ -409,32 +411,26 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     # Apply the same evidence to the public guidance for aggregating raw rows.
     repeated_measures = entities_by_measure.keys() | grain_facts.partially_covered_measures
     for index, column in enumerate(columns):
-        if column.name not in repeated_measures:
+        if column.name in repeated_measures:
+            columns[index] = replace(
+                column,
+                recommendations=qualify_repeated_measure_aggregations(
+                    column.recommendations, tuple(entities_by_measure.get(column.name, ())),
+                ),
+                # The observed repetition weakens the row-grain interpretation
+                # without establishing the true grain of the measure.
+                relationships=tuple(rel for rel in column.relationships if rel.kind != "measure_at_grain"),
+            )
             continue
-        columns[index] = replace(
-            column,
-            recommendations=qualify_repeated_measure_aggregations(
-                column.recommendations, tuple(entities_by_measure.get(column.name, ())),
-            ),
-            # The observed repetition weakens the row-grain interpretation
-            # without establishing the true grain of the measure.
-            relationships=tuple(rel for rel in column.relationships if rel.kind != "measure_at_grain"),
-        )
-    columns = list(
-        annotate_temporal_sum_recommendations(
-            columns,
-            metric_columns,
-            grain=grain,
-            relationships=relationships,
-            row_count=nrows,
-            entity_constant_measures=grain_facts.entity_constant_measures,
-            entity_determinants=grain_facts.entity_determinants,
-            metric_grain_skip_reason=grain_facts.skip_reason,
-            temporal_repeated_measures=grain_facts.temporal_repeated_measures,
-            unchecked_temporal_measures=grain_facts.unchecked_temporal_measures,
-            has_unsupported_repeating_temporal=has_unsupported_repeating_temporal,
-        )
-    )
+        qualification = temporal_qualifications.get(column.name)
+        if qualification is not None:
+            observed_ev, unchecked_evs = qualification
+            columns[index] = replace(
+                column,
+                recommendations=qualify_temporal_measure_aggregations(
+                    column.recommendations, observed=observed_ev, unchecked=unchecked_evs,
+                ),
+            )
     return DatasetContext(
         profile=DatasetProfile(
             nrows, ncols, duplicates, duplicate_rate, _profile_index(df),

@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date
 from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -1868,23 +1869,51 @@ def test_repeated_hourly_traffic_measure_attaches_caveat_without_rewriting_sql()
     assert "already double-counts" not in caveat.lower()
 
     payload = ctx.to_dict()
+    sum_rec = next(
+        r
+        for c in payload["columns"]
+        if c["name"] == "traffic_volume"
+        for r in c["recommendations"]
+        if r["operation"] == "SUM"
+    )
+    assert sum_rec["disposition"] == "caution"
+    assert "SUM is a reasonable starting point" not in sum_rec["rationale"]
+    assert "takes one distinct value per repeated date_time" in sum_rec["rationale"]
+    assert (
+        "Distinct records can have equal values; confirm the intended observation grain before summing raw rows."
+        in sum_rec["rationale"]
+    )
+    assert any(ev["code"] == "measure_constant_per_temporal" for ev in sum_rec["evidence"])
+
     metric_dict = next(m for m in payload["metrics"] if m["name"] == "total_traffic_volume")
     assert metric_dict["sql"] == "SUM(traffic_volume)"
     assert caveat in metric_dict["caveats"]
-    assert caveat in json.loads(ctx.to_json())["metrics"][0]["caveats"]
-    assert caveat in ctx.to_markdown()
+    json_payload = json.loads(ctx.to_json())
+    assert caveat in json_payload["metrics"][0]["caveats"]
+    json_sum_rec = next(
+        r
+        for c in json_payload["columns"]
+        if c["name"] == "traffic_volume"
+        for r in c["recommendations"]
+        if r["operation"] == "SUM"
+    )
+    assert json_sum_rec["disposition"] == "caution"
+    md = ctx.to_markdown()
+    assert caveat in md
+    assert sum_rec["rationale"] in md
 
     compact = ctx.to_context(max_chars=8000)
     assert f"SUM(traffic_volume) · Caveat: {caveat}" in compact
 
     # Even under tighter max_chars budgets, SUM guidance/SQL must never be emitted
     # without its temporal-ambiguity qualification.
-    for budget in (350, 500, 700, 1000):
+    for budget in (350, 500, 700, 1000, 2000):
         bounded = ctx.to_context(max_chars=budget)
         if "SUM(traffic_volume)" in bounded:
             assert "takes one distinct value per repeated date_time" in bounded
         if "traffic_volume: Aggregations: SUM" in bounded:
-            assert "equal values per repeated date_time—confirm grain" in bounded
+            assert "takes one distinct value per repeated date_time" in bounded
+            assert "confirm the intended observation grain before summing raw rows" in bounded
 
 
 def test_regional_sales_panel_counterexample_preserves_sum_and_ratio_with_caveat():
@@ -1912,6 +1941,10 @@ def test_regional_sales_panel_counterexample_preserves_sum_and_ratio_with_caveat
     assert any(
         "takes one distinct value per repeated date_time" in c for c in total_sales.caveats
     )
+    panel_sum = next(r for r in panel_ctx.get_column("sales").recommendations if r.operation == "SUM")
+    assert panel_sum.disposition == "caution"
+    assert "Distinct records can have equal values" in panel_sum.rationale
+    assert "confirm the intended observation grain before summing raw rows" in panel_sum.rationale
 
     with_qty = panel.assign(quantity=[10, 20, 15, 25, 30, 10])
     qty_ctx = inspect(with_qty)
@@ -1976,7 +2009,15 @@ def test_conflicting_measure_values_per_timestamp_distinguish_full_vs_partial_am
     discrete_total = _metric(discrete_ctx, "total_sales")
     assert discrete_total.sql == "SUM(sales)"
     assert not any("confirm the intended observation grain" in c for c in discrete_total.caveats)
-    assert "confirm grain" not in discrete_ctx.to_context(max_chars=4000)
+    assert "confirm the intended observation grain" not in discrete_ctx.to_context(max_chars=4000)
+    discrete_sum = next(
+        r for r in discrete_ctx.get_column("sales").recommendations if r.operation == "SUM"
+    )
+    assert discrete_sum.disposition == "recommended"
+    assert not any(
+        ev.code in {"measure_constant_per_temporal", "measure_partially_constant_per_temporal"}
+        for ev in discrete_sum.evidence
+    )
 
     panel_zeros = panel_discrete.assign(
         sales=[
@@ -2025,11 +2066,17 @@ def test_conflicting_measure_values_per_timestamp_distinguish_full_vs_partial_am
     )
     assert "may either double-count" in partial_caveat
     assert partial_caveat in partial_ctx.to_context(max_chars=8000)
+    partial_sum = next(
+        r for r in partial_ctx.get_column("sales").recommendations if r.operation == "SUM"
+    )
+    assert partial_sum.disposition == "caution"
+    assert "takes one distinct value across 4 of 5 repeated date_time timestamps" in partial_sum.rationale
     bounded = partial_ctx.to_context(max_chars=700)
     if "SUM(sales)" in bounded:
         assert "takes one distinct value across 4 of 5 repeated date_time timestamps" in bounded
     if "sales: Aggregations: SUM" in bounded:
-        assert "equal values on some repeated date_time—confirm grain" in bounded
+        assert "takes one distinct value across 4 of 5 repeated date_time timestamps" in bounded
+        assert "confirm the intended observation grain before summing raw rows" in bounded
 
 
 def test_missing_timestamps_and_missing_measures_handle_temporal_grain_conservatively():
@@ -2148,7 +2195,7 @@ def test_multiple_temporal_columns_and_multiple_measures():
     assert daily_m.sql == "SUM(daily_amount)"
     assert any(
         "takes one distinct value per repeated event_date across observed rows; "
-        "also repeated with equal values on event_hour (observed rows)" in c
+        "also on event_hour (observed rows)" in c
         for c in daily_m.caveats
     )
     assert row_m.sql == "SUM(row_units)"
@@ -2183,7 +2230,7 @@ def test_multiple_temporal_columns_and_multiple_measures():
     mm_metric = _metric(inspect(mismatched_cov), "total_traffic_volume")
     assert any(
         "takes one distinct value per repeated date_time across observed rows; "
-        "also repeated with equal values on z_time (4/6 observed rows)" in c
+        "also on z_time (4/6 observed rows)" in c
         for c in mm_metric.caveats
     )
 
@@ -2227,7 +2274,7 @@ def test_multiple_temporal_columns_and_multiple_measures():
     )
     scm_metric = _metric(inspect(sec_conflict_and_missing), "total_sales")
     assert any(
-        "also repeated with equal values on z_time (4/5 repeated timestamps, 10/12 observed rows)" in c
+        "also on z_time (4/5 repeated timestamps, 10/12 observed rows)" in c
         for c in scm_metric.caveats
     )
     scm_ev = next(ev for ev in scm_metric.evidence if ev.code == "measure_constant_per_temporal")
@@ -2273,6 +2320,13 @@ def test_bounded_temporal_grain_scans_emit_explicit_unverified_caveats():
         for c in row_metric.caveats
     )
     assert "max_exact_rows" in row_bounded.to_context(max_chars=8000)
+    row_sum_rec = next(r for r in row_bounded.get_column("sales").recommendations if r.operation == "SUM")
+    assert row_sum_rec.disposition == "recommended"
+    assert any(
+        ev.code == "temporal_grain_unchecked" and ev.details["reason"] == "max_exact_rows"
+        for ev in row_sum_rec.evidence
+    )
+    assert "repeated timestamps unchecked (max_exact_rows)—verify grain" in row_bounded.to_markdown()
 
     zero_col_bounded = inspect(frame, options=ProfileOptions(max_relationship_columns=0))
     zero_metric = _metric(zero_col_bounded, "total_sales")
@@ -2592,21 +2646,38 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
                     "2026-01-01 10:00",
                     "2026-01-01 11:00",
                     "2026-01-01 11:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 12:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 13:00",
+                    "2026-01-01 14:00",
+                    "2026-01-01 14:00",
                 ]
             ),
             "big_signed": pd.Series(
-                [2**53, 2**53 + 1, 100, 101, 200, pd.NA], dtype="Int64"
+                [2**53, 2**53 + 1, 100, 100, 200, 200, 300, 300, 400, 400, 500, pd.NA],
+                dtype="Int64",
             ),
             "big_unsigned": pd.Series(
-                [2**53, 2**53 + 1, 100, 101, 200, pd.NA], dtype="UInt64"
+                [2**53, 2**53 + 1, 100, 100, 200, 200, 300, 300, 400, 400, 500, pd.NA],
+                dtype="UInt64",
             ),
         }
     )
     large_ctx = inspect(large_int_df)
-    for m_name in ("total_big_signed", "total_big_unsigned"):
+    for col_name, m_name in (
+        ("big_signed", "total_big_signed"),
+        ("big_unsigned", "total_big_unsigned"),
+    ):
         m = _metric(large_ctx, m_name)
         assert m.sql.startswith("SUM(")
-        assert not any("confirm the intended observation grain" in c for c in m.caveats)
+        ev = next(e for e in m.evidence if e.code == "measure_partially_constant_per_temporal")
+        assert ev.details["constant_timestamp_count"] == 4
+        assert ev.details["conflicting_timestamp_count"] == 1
+        sum_rec = next(
+            r for r in large_ctx.get_column(col_name).recommendations if r.operation == "SUM"
+        )
+        assert sum_rec.disposition == "caution"
 
     # 2. Wide table (>20 metrics): columns excluded by _MAX_METRICS still keep SUM temporal guidance.
     wide_data: dict[str, object] = {
@@ -2621,15 +2692,19 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
     metric_cols = {m.columns[0] for m in wide_ctx.metrics if m.kind == "measure_total"}
     assert "sales_amount_23" not in metric_cols
 
-    bounded = wide_ctx.to_context(max_chars=5000)
+    bounded = wide_ctx.to_context(max_chars=12000)
+    assert "sales_amount_23" in bounded
     for line in bounded.splitlines():
         if "sales_amount_" in line and "Aggregations: SUM" in line:
-            assert "equal values per repeated date_time—confirm grain" in line
+            assert "takes one distinct value per repeated date_time" in line
+            assert "confirm the intended observation grain before summing raw rows" in line
     md = wide_ctx.to_markdown()
     assert "sales_amount_23" in md
-    assert "equal values per repeated date_time—confirm grain" in md
+    assert "takes one distinct value per repeated date_time" in md
+    assert "confirm the intended observation grain before summing raw rows" in md
     tail_col = next(c for c in wide_ctx.to_dict()["columns"] if c["name"] == "sales_amount_23")
     sum_rec = next(r for r in tail_col["recommendations"] if r["operation"] == "SUM")
+    assert sum_rec["disposition"] == "caution"
     assert any(ev["code"] == "measure_constant_per_temporal" for ev in sum_rec["evidence"])
 
     # 3. Partially entity-covered measure defers to entity-grain SUM caution (#319).
@@ -2703,11 +2778,12 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
     sec_wide_ctx = inspect(pd.DataFrame(sec_wide))
     assert all(m.columns != ("sales_amount_24",) for m in sec_wide_ctx.metrics if m.kind == "measure_total")
     sec_md = sec_wide_ctx.to_markdown()
-    assert "also b_time (4/5 repeated, 10/12 rows)" in sec_md
-    sec_compact = sec_wide_ctx.to_context(max_chars=12000)
-    assert "also b_time (4/5 repeated, 10/12 rows)" in sec_compact
+    assert "also on b_time (4/5 repeated timestamps, 10/12 observed rows)" in sec_md
+    sec_compact = sec_wide_ctx.to_context(max_chars=18000)
+    assert "also on b_time (4/5 repeated timestamps, 10/12 observed rows)" in sec_compact
     col24_dict = next(c for c in sec_wide_ctx.to_dict()["columns"] if c["name"] == "sales_amount_24")
     rec24_sum = next(r for r in col24_dict["recommendations"] if r["operation"] == "SUM")
+    assert rec24_sum["disposition"] == "caution"
     assert any("b_time (4/5 repeated timestamps, 10/12 observed rows)" in ev["statement"] for ev in rec24_sum["evidence"])
 
     # Simultaneous global skip + unhashable repeating temporal column keeps both unchecked reasons.
@@ -2738,4 +2814,150 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
         assert "repeated timestamps unchecked (unsupported)—verify grain" in g_md
         g_sales_col = next(c for c in g_ctx.to_dict()["columns"] if c["name"] == "sales")
         g_sum_rec = next(r for r in g_sales_col["recommendations"] if r["operation"] == "SUM")
+        assert g_sum_rec["disposition"] == "recommended"
         assert any("due to unsupported timestamp values" in ev["statement"] for ev in g_sum_rec["evidence"])
+
+
+def test_running_total_with_repeated_panel_keeps_running_total_caution():
+    rt_df = pd.DataFrame(
+        {
+            "date_time": pd.to_datetime(
+                [
+                    "2026-01-01",
+                    "2026-01-01",
+                    "2026-01-02",
+                    "2026-01-02",
+                    "2026-01-03",
+                    "2026-01-03",
+                ]
+            ),
+            "region_id": ["r1", "r2", "r1", "r2", "r1", "r2"],
+            "cumulative_sales": [100.0, 100.0, 200.0, 200.0, 300.0, 300.0],
+        }
+    )
+    rt_ctx = inspect(rt_df)
+    rt_sum = next(
+        r for r in rt_ctx.get_column("cumulative_sales").recommendations if r.operation == "SUM"
+    )
+    assert rt_sum.disposition == "caution"
+    assert any(ev.code == "observed_running_total" for ev in rt_sum.evidence)
+    assert not any(ev.code == "measure_constant_per_temporal" for ev in rt_sum.evidence)
+
+
+def test_pyarrow_float_unmasked_nan_does_not_suppress_temporal_caution(monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    ts = pd.to_datetime(
+        [
+            "2026-01-01 09:00",
+            "2026-01-01 09:00",
+            "2026-01-01 10:00",
+            "2026-01-01 10:00",
+            "2026-01-01 11:00",
+            "2026-01-01 11:00",
+            "2026-01-01 12:00",
+            "2026-01-01 12:00",
+            "2026-01-01 13:00",
+            "2026-01-01 13:00",
+        ]
+    )
+    pure_nan_values = [
+        100.0, 100.0,
+        200.0, 200.0,
+        300.0, 300.0,
+        float("nan"), float("nan"),
+        float("nan"), float("nan"),
+    ]
+    mixed_null_nan_values = [
+        100.0, 100.0,
+        200.0, 200.0,
+        300.0, 300.0,
+        None, float("nan"),
+        float("nan"), float("nan"),
+    ]
+    series_cases = [
+        pd.Series(pa.array(pure_nan_values, type=pa.float64()), dtype=pd.ArrowDtype(pa.float64())),
+        pd.Series(pa.array(mixed_null_nan_values, type=pa.float64()), dtype=pd.ArrowDtype(pa.float64())),
+        pd.Series(pd.array([100.0, 100.0, 200.0, 200.0, 300.0, 300.0, pd.NA, float("nan"), float("nan"), float("nan")], dtype="Float64")),
+    ]
+    for s in series_cases:
+        ctx = inspect(pd.DataFrame({"date_time": ts, "sales_amount": s}))
+        metric = _metric(ctx, "total_sales_amount")
+        assert metric.sql.startswith("SUM(")
+        ev = next(e for e in metric.evidence if e.code == "measure_constant_per_temporal")
+        assert ev.details["constant_timestamp_count"] == 3
+        assert ev.details["conflicting_timestamp_count"] == 0
+        sum_rec = next(
+            r for r in ctx.get_column("sales_amount").recommendations if r.operation == "SUM"
+        )
+        assert sum_rec.disposition == "caution"
+
+    # Simulate pandas 2.1 object-array conversion when an Arrow float column contains nulls + NaNs.
+    from oribi.profiling import relationships as rel_mod
+
+    object_fallback = np.array(
+        [100.0, 100.0, 200.0, 200.0, 300.0, 300.0, pd.NA, float("nan"), float("nan"), float("nan")],
+        dtype=object,
+    )
+    monkeypatch.setattr(rel_mod, "_measure_values_array", lambda _series: object_fallback)
+    ctx_obj = inspect(pd.DataFrame({"date_time": ts, "sales_amount": series_cases[1]}))
+    metric_obj = _metric(ctx_obj, "total_sales_amount")
+    assert metric_obj.sql.startswith("SUM(")
+    ev_obj = next(e for e in metric_obj.evidence if e.code == "measure_constant_per_temporal")
+    assert ev_obj.details["constant_timestamp_count"] == 3
+    assert ev_obj.details["conflicting_timestamp_count"] == 0
+    sum_rec_obj = next(
+        r for r in ctx_obj.get_column("sales_amount").recommendations if r.operation == "SUM"
+    )
+    assert sum_rec_obj.disposition == "caution"
+
+
+def test_object_mixed_numpy_scalar_measure_is_row_order_invariant():
+    ts = pd.to_datetime(
+        [
+            "2026-01-01 09:00",
+            "2026-01-01 09:00",
+            "2026-01-01 09:00",
+            "2026-01-01 10:00",
+            "2026-01-01 10:00",
+            "2026-01-01 10:00",
+            "2026-01-01 11:00",
+            "2026-01-01 11:00",
+            "2026-01-01 12:00",
+            "2026-01-01 12:00",
+            "2026-01-01 13:00",
+            "2026-01-01 13:00",
+        ]
+    )
+    order_float_last = pd.Series(
+        [
+            np.int64(2**53 + 1), np.int64(2**53), np.float64(2**53),
+            np.int64(2**53 + 1), np.int64(2**53), np.float64(2**53),
+            100.0, 100.0,
+            200.0, 200.0,
+            300.0, 300.0,
+        ],
+        dtype=object,
+    )
+    order_float_first = pd.Series(
+        [
+            np.float64(2**53), np.int64(2**53 + 1), np.int64(2**53),
+            np.float64(2**53), np.int64(2**53 + 1), np.int64(2**53),
+            100.0, 100.0,
+            200.0, 200.0,
+            300.0, 300.0,
+        ],
+        dtype=object,
+    )
+    for series in (order_float_last, order_float_first):
+        ctx = inspect(pd.DataFrame({"date_time": ts, "amount": series}))
+        metric = _metric(ctx, "total_amount")
+        assert metric.sql.startswith("SUM(")
+        assert not any(
+            ev.code in {"measure_constant_per_temporal", "measure_partially_constant_per_temporal"}
+            for ev in metric.evidence
+        )
+        assert not any("confirm the intended observation grain" in c for c in metric.caveats)
+        sum_rec = next(
+            r for r in ctx.get_column("amount").recommendations if r.operation == "SUM"
+        )
+        assert sum_rec.disposition == "recommended"
