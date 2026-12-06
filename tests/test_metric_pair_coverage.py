@@ -172,3 +172,35 @@ def test_ratio_checks_overlap_when_both_inputs_are_missing_entire_entities(quant
         assert _evaluate(frame, ratio.sql) == 5.0
         evidence = next(e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete")
         assert evidence.details["paired_entity_count"] == paired_entities
+
+
+_HALF_REVENUE = [10.0, 10.0, 20.0, 20.0, None, None, None, None]
+
+
+@pytest.mark.parametrize(("revenue", "quantity", "expected"), [
+    (_HALF_REVENUE, [None, None, None, None, 2.0, 3.0, 4.0, 5.0], None),
+    (_HALF_REVENUE, [None, None, 2.0, 3.0, None, None, 4.0, 5.0], 30 / 14),
+    ([10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0], [1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 100 / 30),
+], ids=["disjoint", "partial-overlap", "full-overlap"])
+def test_mixed_entity_and_row_plan_checks_overlap_on_entity_key(revenue, quantity, expected):
+    frame = pd.DataFrame({
+        "order_id": [1, 1, 2, 2, 3, 3, 4, 4],
+        "line_id": list(range(10, 18)),
+        "revenue": revenue,
+        "quantity": quantity,
+    })
+    metrics = {metric.name: metric for metric in inspect(frame).metrics}
+    assert _evaluate(frame, metrics["total_quantity"].sql) == sum(q for q in quantity if q is not None)
+    if expected is None:
+        assert "revenue_per_unit" not in metrics
+        return
+    ratio = metrics["revenue_per_unit"]
+    assert "num_per_order" in ratio.sql and "SUM(quantity) FROM dataset" in ratio.sql
+    assert _evaluate(frame, ratio.sql) == pytest.approx(expected)
+    coverage = [e for e in ratio.evidence if e.code == "measure_entity_coverage_incomplete"]
+    caveats = [c for c in ratio.caveats if "at order_id grain" in c]
+    if None not in revenue:
+        assert not coverage and not caveats
+    else:
+        assert coverage[0].details["paired_entity_count"] == 1
+        assert len(caveats) == 1

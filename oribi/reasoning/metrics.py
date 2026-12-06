@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
+from typing import Literal
 
 from ..models.context import ColumnContext
 from ..models.evidence import Evidence, GrainContext, MetricDefinition, RelationshipContext
@@ -1187,6 +1188,65 @@ def _infer_entity_ratios(
 _SharedEntityCount = Callable[[str, str, str], int | None]
 
 
+def _entity_coverage(
+    entity: ColumnContext,
+    numerator: ColumnContext,
+    denominator: ColumnContext,
+    entities_without_measure: Mapping[tuple[str, str], int],
+    count_shared_entities: _SharedEntityCount | None,
+    unverified_measures: Mapping[str, str],
+) -> tuple[Evidence, str] | None | Literal[False]:
+    """Check that both ratio inputs describe the same ``entity`` population.
+
+    Returns ``False`` when the inputs share no entity, ``None`` when coverage
+    is complete, and otherwise the evidence and caveat to attach.
+    """
+    unscanned = [
+        col.name for col in (numerator, denominator)
+        if col.name in unverified_measures and col.statistics.missing_count > 0
+    ]
+    if unscanned:
+        caveat = (
+            f"Paired observation coverage for {numerator.name} and {denominator.name} at {entity.name} "
+            "grain was not checked; verify that the measures describe overlapping populations."
+        )
+        return Evidence("measure_entity_coverage_unavailable", caveat, {"entity_column": entity.name}), caveat
+    missing = {
+        col.name: count
+        for col in (numerator, denominator)
+        if (count := entities_without_measure.get((entity.name, col.name)))
+    }
+    if not missing:
+        return None
+    details: dict[str, object] = {"entity_column": entity.name, "entities_without_measure": missing}
+    checked = True
+    # Disjoint coverage is possible only if the missing counts can cover
+    # the entire population. Scan just the candidate pair in that case.
+    if sum(missing.values()) >= entity.statistics.distinct_count:
+        paired_entities = (
+            None if count_shared_entities is None
+            else count_shared_entities(entity.name, numerator.name, denominator.name)
+        )
+        if paired_entities == 0:
+            return False
+        checked = paired_entities is not None
+        if checked:
+            details["paired_entity_count"] = paired_entities
+    gaps = ", ".join(f"{col} missing for {count:,}" for col, count in missing.items())
+    caveat = (
+        f"Paired observation coverage for {numerator.name} and {denominator.name} at {entity.name} "
+        f"grain is incomplete ({gaps}). Confirm the entity population before comparing the totals."
+    )
+    if not checked:
+        caveat += " Entity overlap was not checked."
+    evidence = Evidence(
+        "measure_entity_coverage_incomplete",
+        f"At least one {entity.name} value has no observation for a ratio input.",
+        details,
+    )
+    return evidence, caveat
+
+
 def _build_measure_ratio(
     name: str,
     label: str,
@@ -1287,32 +1347,6 @@ def _build_measure_ratio(
             _dedup_caveat(numerator, num_det),
             _dedup_caveat(denominator, den_det),
         )
-        missing = {
-            col.name: count
-            for col in (numerator, denominator)
-            if (count := entities_without_measure.get((num_det.name, col.name)))
-        }
-        if missing:
-            details: dict[str, object] = {"entity_column": num_det.name, "entities_without_measure": missing}
-            # Disjoint coverage is possible only if the missing counts can cover
-            # the entire population. Scan just the candidate pair in that case.
-            if count_shared_entities is not None and sum(missing.values()) >= num_det.statistics.distinct_count:
-                paired_entities = count_shared_entities(num_det.name, numerator.name, denominator.name)
-                if paired_entities == 0:
-                    return None
-                if paired_entities is not None:
-                    details["paired_entity_count"] = paired_entities
-            gaps = ", ".join(f"{col} missing for {count:,}" for col, count in missing.items())
-            statement = f"At least one {num_det.name} value has no observation for a ratio input."
-            evidence_list.append(Evidence(
-                "measure_entity_coverage_incomplete", statement,
-                details,
-            ))
-            caveats = _merge_caveats(
-                caveats,
-                f"Paired observation coverage for {numerator.name} and {denominator.name} at {num_det.name} "
-                f"grain is incomplete ({gaps}). Confirm the entity population before comparing the totals.",
-            )
     else:
         ctes: list[str] = []
         extra_caveats: list[str] = []
@@ -1349,6 +1383,18 @@ def _build_measure_ratio(
         float_prefix = "" if _is_float_column(numerator) else "1.0 * "
         sql = f"WITH {', '.join(ctes)} SELECT {float_prefix}{num_select} / NULLIF({den_select}, 0)"
         caveats = _merge_caveats(base_caveats, *extra_caveats)
+
+    # Any deduplicating key is a known entity grain: both inputs must overlap on it,
+    # including when the other input is summed from raw rows.
+    for entity in {det.name: det for det in (num_det, den_det) if det is not None}.values():
+        coverage = _entity_coverage(
+            entity, numerator, denominator, entities_without_measure, count_shared_entities, unverified_measures,
+        )
+        if coverage is False:
+            return None
+        if coverage:
+            evidence_list.append(coverage[0])
+            caveats = _merge_caveats(caveats, coverage[1])
 
     return (
         (0, -confidence, name),
