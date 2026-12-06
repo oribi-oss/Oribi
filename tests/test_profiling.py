@@ -3,6 +3,7 @@ import math
 import tracemalloc
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -1269,3 +1270,35 @@ def test_long_decimal_coefficient_does_not_scale_every_row():
     assert column.statistics.minimum == 1.0
     assert column.statistics.median == 12.34
     assert column.semantic.role == "measure"
+
+
+def _exact_sample_skewness(values):
+    exact = [Fraction(value) for value in values]
+    n = len(exact)
+    mean = sum(exact) / n
+    m2 = sum((value - mean) ** 2 for value in exact) / n
+    m3 = sum((value - mean) ** 3 for value in exact) / n
+    # Keep the scale-free ratio exact: tiny moments underflow float64 on their own.
+    return math.copysign(math.sqrt(m3 ** 2 / m2 ** 3), m3) * math.sqrt(n * (n - 1)) / (n - 2)
+
+
+@pytest.mark.parametrize("values", [
+    pytest.param([Decimal(f"{k}e-401") for k in (3, 4, 6, 9, 12, 20, 40, 70, 90, 100)], id="straddles-floor"),
+    pytest.param([Decimal(f"{k}e-500") for k in (1, 2, 3, 4, 10, 30)], id="below-floor"),
+    pytest.param([Decimal("1." + "0" * 449 + str(k)) for k in (1, 2, 3, 4, 9)], id="offset-steps-below-floor"),
+])
+def test_decimal_skewness_is_withheld_when_rounding_hides_the_shape(values):
+    # Digits below 1e-400 are rounded away to bound work. Skewness is scale-free,
+    # so report none rather than the shape of the rounding grid.
+    stats = inspect(pd.DataFrame({"x": pd.Series(values, dtype=object)})).get_column("x").statistics
+    assert stats.skewness is None
+    assert stats.distinct_count == len(values)
+
+
+@pytest.mark.parametrize("values", [
+    pytest.param([Decimal("1." + "0" * 389 + str(k)) for k in (1, 2, 3, 4, 9)], id="offset-steps-above-floor"),
+    pytest.param([Decimal("1e-500"), Decimal(1), Decimal(2), Decimal(10)], id="tiny-value-in-wide-spread"),
+])
+def test_decimal_skewness_survives_when_rounding_is_below_the_spread(values):
+    stats = inspect(pd.DataFrame({"x": pd.Series(values, dtype=object)})).get_column("x").statistics
+    assert stats.skewness == pytest.approx(_exact_sample_skewness(values), rel=1e-12)

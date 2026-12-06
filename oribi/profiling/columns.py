@@ -249,31 +249,49 @@ def _interpolate_quartile(ordered: list[int], scale: int, quartile: int) -> floa
 
 
 # Digits below 1e-400 are far under half the smallest float64 subnormal, so
-# they only matter for exact rounding ties.
-# ponytail: rounded away to bound the common denominator; exact ties at that scale are not preserved.
+# they only matter for exact rounding ties in mean, median, deviation and quantiles.
+# ponytail: rounded away to bound the common denominator; exact ties at that scale
+# are not preserved, and skewness is withheld when the rounding is visible in the
+# spread (for example, a column whose values all sit near 1e-400).
 _MIN_DECIMAL_EXPONENT = -400
 _DECIMAL_FLOOR = Decimal(f"1e{_MIN_DECIMAL_EXPONENT}")
+_MAX_DECIMAL_DENOMINATOR = 10 ** -_MIN_DECIMAL_EXPONENT
+# Rounding errors this many orders below the spread cannot move float64 skewness.
+_SKEWNESS_SPREAD_DIGITS = 20
 
 
 def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
     # Put every value over one common denominator so sums, ordering and
     # interpolation stay exact in Python integers. Fixed-scale currency has a
     # single denominator, so this costs one C call and one multiply per value.
-    # A long coefficient sets a deep exponent even at ordinary magnitudes, and
-    # that exponent becomes every row's denominator. Cap it by rounding first.
-    # Finite inputs are below 1e309, so 800 digits always hold the result.
-    deep = [value for value in decimals if cast(int, value.as_tuple().exponent) < _MIN_DECIMAL_EXPONENT]
-    with localcontext(Context(prec=800)):
-        rounded = {value: value.quantize(_DECIMAL_FLOOR) for value in deep}
-    ratios = [rounded.get(value, value).as_integer_ratio() for value in decimals]
-    denominators = {denominator for _, denominator in ratios}
+    ratios: list[tuple[int, int] | None] = [
+        value.as_integer_ratio() if value.adjusted() >= _MIN_DECIMAL_EXPONENT else None
+        for value in decimals
+    ]
+    # A tiny value or a long coefficient would make its denominator every row's
+    # scale. Round just those values; finite inputs are below 1e309, so 800
+    # digits always hold the result.
+    deep = [
+        index for index, ratio in enumerate(ratios)
+        if ratio is None or ratio[1] > _MAX_DECIMAL_DENOMINATOR
+    ]
+    rounding_changed_values = False
+    if deep:
+        with localcontext(Context(prec=800)):
+            for index in deep:
+                rounded = decimals[index].quantize(_DECIMAL_FLOOR)
+                rounding_changed_values |= rounded != decimals[index]
+                ratios[index] = rounded.as_integer_ratio()
+    exact_ratios = cast(list[tuple[int, int]], ratios)
+    denominators = {denominator for _, denominator in exact_ratios}
     scale = math.lcm(*denominators)
-    exact = sorted(numerator * (scale // denominator) for numerator, denominator in ratios)
+    exact = sorted(numerator * (scale // denominator) for numerator, denominator in exact_ratios)
+    del ratios, exact_ratios  # Free one tuple per row before building the float sample.
     origin = exact[0]
     # Translate and scale by the exact span so a large offset cannot round
     # away small differences before float64 dispersion is computed.
     span = exact[-1] - origin or 1
-    centered = pd.Series([(value - origin) / span for value in exact], dtype="float64")
+    centered = pd.Series(np.fromiter(((value - origin) / span for value in exact), dtype="float64", count=len(exact)))
     deviation = None
     if len(exact) > 1:
         # The span can exceed float64 even when the deviation is representable.
@@ -295,9 +313,16 @@ def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tup
             "0.5": median,
             "0.75": _interpolate_quartile(exact, scale, 3),
         }
-    if len(exact) >= 3 and centered.nunique() > 1:
+    # Skewness is scale-free, so values snapped to the rounding grid can report a
+    # confident but wrong shape. Withhold it unless the spread dwarfs that grid.
+    skewness_reliable = not rounding_changed_values or (
+        span * 10 ** -(_MIN_DECIMAL_EXPONENT + _SKEWNESS_SPREAD_DIGITS) >= scale
+    )
+    if len(exact) >= 3 and centered.nunique() > 1 and skewness_reliable:
         values["skewness"] = _float_sample_skewness(centered)
-    fractional = denominators != {1} or any(value != value.to_integral_value() for value in deep)
+    fractional = denominators != {1} or any(
+        decimals[index] != decimals[index].to_integral_value() for index in deep
+    )
     return values, fractional
 
 
