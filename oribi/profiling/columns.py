@@ -3,7 +3,7 @@
 import math
 import warnings
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from heapq import nsmallest
 from itertools import groupby
@@ -239,49 +239,66 @@ def _float_sample_skewness(sample: pd.Series) -> float | None:
     return float(cast(Any, rescaled))
 
 
-def _interpolate_quartile(ordered: list[Fraction], quartile: int) -> float:
-    """Interpolate exact values at an integer multiple of one quarter."""
+def _interpolate_quartile(ordered: list[int], scale: int, quartile: int) -> float:
+    """Interpolate exact scaled integers at an integer multiple of one quarter."""
     index, remainder = divmod((len(ordered) - 1) * quartile, 4)
-    lower = ordered[index]
+    lower = ordered[index] * 4
     if remainder:
-        lower += (ordered[index + 1] - lower) * remainder / 4
-    return float(lower)
+        lower += (ordered[index + 1] - ordered[index]) * remainder
+    return float(Fraction(lower, 4 * scale))
+
+
+# Digits below 1e-400 are far under half the smallest float64 subnormal, so
+# they only matter for exact rounding ties.
+# ponytail: rounded away to bound the common denominator; exact ties at that scale are not preserved.
+_MIN_DECIMAL_EXPONENT = -400
+_DECIMAL_FLOOR = Decimal(f"1e{_MIN_DECIMAL_EXPONENT}")
 
 
 def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
-    # Values that round to zero can have arbitrarily negative exponents in an
-    # object column. Keep their exact bounds without building huge denominators.
-    exact = sorted(Fraction(value) if float(value) else Fraction(0) for value in decimals)
-    minimum, maximum = min(decimals), max(decimals)
+    # Put every value over one common denominator so sums, ordering and
+    # interpolation stay exact in Python integers. Fixed-scale currency has a
+    # single denominator, so this costs one C call and one multiply per value.
+    # A long coefficient sets a deep exponent even at ordinary magnitudes, and
+    # that exponent becomes every row's denominator. Cap it by rounding first.
+    # Finite inputs are below 1e309, so 800 digits always hold the result.
+    deep = [value for value in decimals if cast(int, value.as_tuple().exponent) < _MIN_DECIMAL_EXPONENT]
+    with localcontext(Context(prec=800)):
+        rounded = {value: value.quantize(_DECIMAL_FLOOR) for value in deep}
+    ratios = [rounded.get(value, value).as_integer_ratio() for value in decimals]
+    denominators = {denominator for _, denominator in ratios}
+    scale = math.lcm(*denominators)
+    exact = sorted(numerator * (scale // denominator) for numerator, denominator in ratios)
     origin = exact[0]
     # Translate and scale by the exact span so a large offset cannot round
     # away small differences before float64 dispersion is computed.
-    span = exact[-1] - origin or Fraction(1)
-    centered = pd.Series([float((value - origin) / span) for value in exact], dtype="float64")
+    span = exact[-1] - origin or 1
+    centered = pd.Series([(value - origin) / span for value in exact], dtype="float64")
     deviation = None
     if len(exact) > 1:
         # The span can exceed float64 even when the deviation is representable.
         try:
-            deviation = float(Fraction(_float_sample_deviation(centered)) * span)
+            deviation = float(Fraction(_float_sample_deviation(centered)) * Fraction(span, scale))
         except OverflowError:
             pass
-    median = _interpolate_quartile(exact, 2)
+    median = _interpolate_quartile(exact, scale, 2)
     values: dict[str, Any] = {
-        "minimum": minimum,
-        "maximum": maximum,
-        "mean": float(sum(exact) / len(exact)),
+        "minimum": min(decimals),
+        "maximum": max(decimals),
+        "mean": float(Fraction(sum(exact), len(exact) * scale)),
         "median": median,
         "standard_deviation": deviation,
     }
     if include_quantiles:
         values["quantiles"] = {
-            "0.25": _interpolate_quartile(exact, 1),
+            "0.25": _interpolate_quartile(exact, scale, 1),
             "0.5": median,
-            "0.75": _interpolate_quartile(exact, 3),
+            "0.75": _interpolate_quartile(exact, scale, 3),
         }
     if len(exact) >= 3 and centered.nunique() > 1:
         values["skewness"] = _float_sample_skewness(centered)
-    return values, any(value != value.to_integral_value() for value in decimals)
+    fractional = denominators != {1} or any(value != value.to_integral_value() for value in deep)
+    return values, fractional
 
 
 def profile_column(
@@ -301,6 +318,10 @@ def profile_column(
         non_finite_count = len(non_null) - obs.finite_count
         if decimals:
             values, has_fractional_values = _decimal_statistics(decimals, include_quantiles)
+            if not isinstance(s.dtype, pd.ArrowDtype):
+                # Object-backed bounds have always been float64; keep that public contract.
+                values["minimum"] = float(values["minimum"])
+                values["maximum"] = float(values["maximum"])
         values.update(
             zero_count=sum(value == 0 for value in original),
             negative_count=sum(value < 0 for value in original),

@@ -1,4 +1,6 @@
+import json
 import math
+import tracemalloc
 import warnings
 from decimal import Decimal
 
@@ -71,8 +73,8 @@ def test_decimal_prices_have_numeric_statistics_and_measure_semantics(repeat):
     assert any(e.code == "decimal_values" for e in column.semantic.evidence)
     assert stats.missing_count == 1
     assert stats.distinct_count == 3
-    assert stats.minimum == Decimal("1.01")
-    assert stats.maximum == Decimal("3.03")
+    assert stats.minimum == pytest.approx(1.01)
+    assert stats.maximum == pytest.approx(3.03)
     assert stats.mean == pytest.approx(2.02)
     assert stats.median == pytest.approx(2.02)
     assert stats.quantiles["0.5"] == pytest.approx(2.02)
@@ -143,8 +145,10 @@ def test_decimal_moments_preserve_fractional_steps(origin, storage):
     assert column.semantic.role == "measure"
     assert any(metric.name == "total_amount" for metric in result.metrics)
 
-    assert stats.minimum == amounts[0]
-    assert stats.maximum == amounts[-1]
+    # Object-backed bounds keep their float64 contract; Arrow bounds stay exact.
+    bound = float if storage == "object" else Decimal
+    assert stats.minimum == bound(amounts[0]) and type(stats.minimum) is bound
+    assert stats.maximum == bound(amounts[-1]) and type(stats.maximum) is bound
     assert stats.standard_deviation == pytest.approx(math.sqrt(1 / 6000))
     assert stats.skewness == pytest.approx(0)
     assert stats.mean == stats.median == float(Decimal(f"{origin}.025"))
@@ -165,8 +169,7 @@ def test_decimal_dispersion_survives_an_offset_much_larger_than_its_span():
     result = inspect(pd.DataFrame({"amount": pd.Series(values, dtype=object)}))
     column = result.get_column("amount")
 
-    assert column.statistics.minimum == values[0]
-    assert column.statistics.maximum == values[-1]
+    assert column.statistics.minimum == column.statistics.maximum == 1e300
     assert column.statistics.standard_deviation == pytest.approx(math.sqrt(5 / 3) * 1e-100, abs=0)
     assert column.statistics.skewness == pytest.approx(0)
     assert column.semantic.role == "measure"
@@ -239,8 +242,8 @@ def test_decimal_numeric_moments_exclude_infinities():
 
     assert column.logical_type == "numeric"
     assert column.statistics.missing_count == 1
-    assert column.statistics.minimum == Decimal("1.5")
-    assert column.statistics.maximum == Decimal("2.5")
+    assert column.statistics.minimum == pytest.approx(1.5)
+    assert column.statistics.maximum == pytest.approx(2.5)
     assert column.statistics.mean == pytest.approx(2.0)
 
 
@@ -248,8 +251,8 @@ def test_object_decimal_values_beyond_float_range_keep_existing_counts():
     tiny, huge = Decimal("1e-100000000"), Decimal("1e100000000")
     frame = pd.DataFrame({"amount": pd.Series([tiny, Decimal("1.5"), Decimal("2.5"), huge], dtype=object)})
     column = inspect(frame).get_column("amount")
-    assert column.statistics.minimum == tiny
-    assert column.statistics.maximum == Decimal("2.5")
+    assert column.statistics.minimum == 0.0
+    assert column.statistics.maximum == 2.5
     assert column.statistics.zero_count == 0
     assert column.statistics.mean == pytest.approx(4 / 3)
     assert any(w.code == "non_finite_measure_values" for w in column.warnings)
@@ -1231,3 +1234,38 @@ def test_sparse_object_column_profiles_like_dense_with_missing_values(values):
     assert [r.operation for r in sparse_column.recommendations] == [
         r.operation for r in dense_column.recommendations
     ]
+
+
+def test_object_decimal_bounds_keep_numeric_export_contract():
+    frame = pd.DataFrame({"amount": [Decimal("0.10"), Decimal("0.20"), Decimal("0.30")]})
+    context = inspect(frame)
+    stats = context.get_column("amount").statistics
+    assert type(stats.minimum) is float and type(stats.maximum) is float
+    for exported in (
+        context.to_dict(include_values=True)["columns"][0]["statistics"],
+        json.loads(context.to_json(include_values=True))["columns"][0]["statistics"],
+    ):
+        assert (exported["minimum"], exported["maximum"]) == (0.1, 0.3)
+
+
+def test_object_decimal_aggregates_round_subnormal_results_exactly():
+    frame = pd.DataFrame({"x": [Decimal("2e-324"), Decimal("4e-324")]})
+    stats = inspect(frame, options=ProfileOptions(include_quantiles=True)).get_column("x").statistics
+    # The exact mean and median, 3e-324, round to the smallest subnormal.
+    assert stats.mean == stats.median == 5e-324
+
+
+def test_long_decimal_coefficient_does_not_scale_every_row():
+    long_value = Decimal("1." + "0" * 20_000 + "1")
+    frame = pd.DataFrame({"amount": [Decimal("12.34")] * 20_000 + [long_value]})
+    tracemalloc.start()
+    try:
+        column = inspect(frame).get_column("amount")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Scaling every row to the long value's denominator peaked near 170 MB.
+    assert peak < 50_000_000
+    assert column.statistics.minimum == 1.0
+    assert column.statistics.median == 12.34
+    assert column.semantic.role == "measure"
