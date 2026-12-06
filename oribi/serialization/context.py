@@ -9,12 +9,14 @@ from ..models.evidence import MetricDefinition, Warning
 from .aggregations import aggregation_conditions, format_temporal_evidence_condition
 from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
+from .semantic_type import describe_semantic_type
 
 
 class _OptionalText(NamedTuple):
     text: str
     evidence: str = ""
     values: str = ""
+    semantic: str = ""
 
 
 _ContextLine = str | _OptionalText
@@ -34,7 +36,7 @@ def prioritize_warnings(warnings: Iterable[Warning]) -> list[Warning]:
 
 
 def _render_with_evidence(sections: Sequence[Sequence[_ContextLine]], max_chars: int) -> str | None:
-    """Allocate space to required text, evidence, then optional value details."""
+    """Allocate required text, existing evidence, type evidence, then values."""
     lines: list[_ContextLine] = []
     for section in sections:
         if lines:
@@ -47,6 +49,7 @@ def _render_with_evidence(sections: Sequence[Sequence[_ContextLine]], max_chars:
 
     rendered: list[str] = []
     value_lines: list[tuple[int, str]] = []
+    semantic_lines: list[tuple[int, str]] = []
     for line in lines:
         if isinstance(line, str):
             rendered.append(line)
@@ -57,7 +60,13 @@ def _render_with_evidence(sections: Sequence[Sequence[_ContextLine]], max_chars:
                 available -= len(line.evidence)
             if line.values:
                 value_lines.append((len(rendered), line.values))
+            if line.semantic:
+                semantic_lines.append((len(rendered), line.semantic))
             rendered.append(text)
+    for index, semantic in semantic_lines:
+        if len(semantic) <= available:
+            rendered[index] += semantic
+            available -= len(semantic)
     for index, values in value_lines:
         if len(values) <= available:
             rendered[index] += values
@@ -205,12 +214,18 @@ def _column_role_lines(context: Any) -> list[_ContextLine]:
     lines: list[_ContextLine] = ["COLUMN ROLES"]
     for column in sorted(context.columns, key=lambda item: item.name):
         role = labels.get(column.semantic.role, column.semantic.role)
+        semantic_type = describe_semantic_type(column.semantic)
         line = f"- {_compact_column_label(column.name)}: {role} ({column.semantic.confidence:.0%} confidence)"
         basis = next((
             evidence.statement for evidence in column.semantic.evidence
             if evidence.code in {"iso_temporal_values", "temporal_object_values"}
         ), "")
-        lines.append(_OptionalText(line, evidence=f" · {basis}") if basis else line)
+        temporal_detail = f" · {basis}" if basis else ""
+        type_detail = f" · role confidence is the percentage shown; {semantic_type}" if semantic_type else ""
+        if temporal_detail or type_detail:
+            lines.append(_OptionalText(line, evidence=temporal_detail, semantic=type_detail))
+        else:
+            lines.append(line)
     return lines if len(lines) > 1 else []
 
 

@@ -2494,7 +2494,7 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
     sum_rec = next(r for r in tail_col["recommendations"] if r["operation"] == "SUM")
     assert any(ev["code"] == "measure_constant_per_temporal" for ev in sum_rec["evidence"])
 
-    # 3. Partially entity-covered measure omitted from total metrics still retains temporal SUM guidance.
+    # 3. Partially entity-covered measure defers to entity-grain SUM caution (#319).
     partial_ent_df = pd.DataFrame(
         {
             "order_id": [1, 1, 2, 2, None, None],
@@ -2513,8 +2513,13 @@ def test_nullable_large_int64_and_wide_table_beyond_metric_cap_preserve_temporal
     )
     pe_ctx = inspect(partial_ent_df)
     assert all(m.name != "total_sales_amount" for m in pe_ctx.metrics)
-    assert "equal values per repeated date_time—confirm grain" in pe_ctx.to_markdown()
-    assert "equal values per repeated date_time—confirm grain" in pe_ctx.to_context(max_chars=5000)
+    pe_sum = next(
+        r for r in pe_ctx.get_column("sales_amount").recommendations if r.operation == "SUM"
+    )
+    assert pe_sum.disposition == "caution"
+    assert pe_sum.evidence[-1].code == "observed_repeated_measure_grain"
+    assert "Avoid summing raw rows" in pe_ctx.to_markdown()
+    assert "Avoid summing raw rows" in pe_ctx.to_context(max_chars=5000)
 
     # 4. Wide table (>20 metrics) preserves secondary temporal conflict+missing and distinct skip reasons.
     class _UnhashableDate(date):

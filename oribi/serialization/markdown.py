@@ -6,6 +6,7 @@ from typing import Any
 from .aggregations import aggregation_conditions
 from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
+from .semantic_type import describe_semantic_type
 
 _MARKDOWN_SPECIALS = re.compile(r"[\\`*\[\]<>~|]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])")
 _LINE_BREAKS = re.compile(r"\s*[\r\n]+\s*")
@@ -123,12 +124,13 @@ def to_markdown(context: Any, *, include_values: bool = False) -> str:
     }
 
     lines += ["", "## Column roles", ""]
-    lines.extend(
-        f"- **{_md_column_name(column.name)}**: "
-        f"{role_labels.get(column.semantic.role, column.semantic.role)} "
-        f"({column.semantic.confidence:.0%} confidence)"
-        for column in sorted(context.columns, key=lambda item: item.name)
-    )
+    for column in sorted(context.columns, key=lambda item: item.name):
+        semantic_type = describe_semantic_type(column.semantic)
+        confidence = "role confidence" if semantic_type else "confidence"
+        line = (f"- **{_md_column_name(column.name)}**: "
+                f"{role_labels.get(column.semantic.role, column.semantic.role)} "
+                f"({column.semantic.confidence:.0%} {confidence})")
+        lines.append(line + (f" · {semantic_type}" if semantic_type else ""))
 
     if context.relationships or any(
         column.relationships for column in context.columns

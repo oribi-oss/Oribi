@@ -20,6 +20,53 @@ _TEMPERATURE_UNIT_TOKENS = {
     "c", "celsius", "deg", "degree", "degrees", "f", "fahrenheit", "k", "kelvin",
 }
 
+_DECLARED_ADDITIVITY = {
+    "non_additive": (
+        "not_applicable",
+        "The source declares this measure non-additive.",
+        "Check whether a mean is meaningful for this non-additive measure and which weights it needs.",
+    ),
+    "snapshot": (
+        "caution",
+        "SUM snapshots only across distinct entities at a common as-of time and after checking the grain.",
+        "A mean of snapshots depends on the sampling intervals and the population.",
+    ),
+    "cumulative": (
+        "not_applicable",
+        "Successive cumulative readings include earlier activity.",
+        "For cumulative readings, check intervals and resets before computing changes.",
+    ),
+    "unknown": (
+        "caution",
+        "Confirm which dimensions support SUM before aggregating this measure.",
+        "Confirm the measure's meaning and weighting before averaging.",
+    ),
+}
+
+
+def _restrict_additivity(
+    recommendations: list[Recommendation], declaration: object,
+    *, preserve_rationale: bool,
+) -> list[Recommendation]:
+    if not isinstance(declaration, str) or declaration not in _DECLARED_ADDITIVITY:
+        return recommendations
+    sum_disposition, sum_reason, mean_reason = _DECLARED_ADDITIVITY[declaration]
+    source = Evidence(
+        "declared_measure_additivity",
+        f"The source declares the measure's additivity as {declaration}.",
+        {"additivity": declaration},
+    )
+    revised = []
+    for rec in recommendations:
+        if rec.operation not in {"SUM", "MEAN"} or rec.disposition not in {"caution", "recommended"}:
+            revised.append(rec)
+            continue
+        disposition, rationale = (sum_disposition, sum_reason) if rec.operation == "SUM" else ("caution", mean_reason)
+        if preserve_rationale:
+            rationale = f"{rec.rationale} {rationale}"
+        revised.append(Recommendation(rec.operation, disposition, rationale, (*rec.evidence, source)))
+    return revised
+
 
 def _is_temperature_reading(words: list[str]) -> bool:
     """Match names ending in "temperature", optionally followed by its unit."""
@@ -32,6 +79,7 @@ def _is_temperature_reading(words: list[str]) -> bool:
 def reason_column(
     name: str, logical_type: str, semantic: SemanticContext, stats: StatisticsContext, row_count: int,
     *, summary_guidance: tuple[Recommendation, ...] = (), non_finite_count: int = 0,
+    declared_additivity: object = None,
 ) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
     """Build guidance with name-based qualifications for derived measures and balance snapshots."""
     recommendations: list[Recommendation] = []
@@ -60,6 +108,7 @@ def reason_column(
         axis_words = words[:-1] if words and words[-1] in _COORDINATE_UNIT_TOKENS else words
         coordinate_axis_hint = bool(axis_words) and axis_words[-1] in _COORDINATE_AXIS_TOKENS
         temperature_hint = _is_temperature_reading(words)
+        has_domain_guidance = True
         if summary_guidance:
             recommendations.extend(summary_guidance)
         elif (
@@ -95,9 +144,13 @@ def reason_column(
             recommendations.append(Recommendation("SUM", "caution", "Balance snapshots should not be summed across time. Summing across entities can be valid at a common as-of time after checking the entity grain.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", "For an average balance over time, check snapshot intervals and use time weighting when intervals are unequal.", evidence))
         else:
+            has_domain_guidance = False
             recommendations.append(Recommendation("SUM", "recommended", "SUM is a reasonable starting point for additive quantities to measure total volume across observations.", semantic.evidence))
             recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", semantic.evidence))
         if not summary_guidance:
+            recommendations = _restrict_additivity(
+                recommendations, declared_additivity, preserve_rationale=has_domain_guidance,
+            )
             recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
             recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
             recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
@@ -147,6 +200,38 @@ def reason_column(
         ratio = stats.distinct_count / observed if observed else 0.0
         warnings.append(Warning("high_cardinality_text", "low", "High-cardinality text", f"{name} has {stats.distinct_count} distinct text values across {observed} non-missing rows.", (Evidence("distinct_count", f"{stats.distinct_count} distinct values ({ratio:.1%} of non-missing rows)", {"distinct_count": stats.distinct_count, "non_missing_count": observed, "uniqueness_ratio": ratio}),), "Grouping or aggregating by this column may produce many small groups.", "Use it as a label or free text rather than as a grouping dimension, or bucket it before grouping."))
     return tuple(recommendations), tuple(warnings)
+
+
+def qualify_repeated_measure_aggregations(
+    recommendations: tuple[Recommendation, ...], entity_columns: tuple[str, ...],
+) -> tuple[Recommendation, ...]:
+    """Qualify row-level aggregations using observed entity-grain repetition."""
+    if entity_columns:
+        entities = ", ".join(entity_columns)
+        finding = (
+            f"Observed values are constant within groups when grouped separately by {entities}. "
+            "Distinct records can have equal values."
+        )
+        sum_guidance = (
+            "Avoid summing raw rows. Total one observation per entity only after confirming "
+            "the measure's business grain and that it can be summed across those entities."
+        )
+    else:
+        finding = "Values repeat in the observed groups. Some measure values have missing entity identifiers."
+        sum_guidance = (
+            "Avoid summing raw rows. Resolve the missing identifiers and confirm the measure's business grain "
+            "and additivity before totaling."
+        )
+    evidence = Evidence("observed_repeated_measure_grain", finding, {"entity_columns": entity_columns})
+    guidance = {
+        "SUM": f"{finding} {sum_guidance}",
+        "MEAN": "A mean across raw rows can weight entities by their row counts. Confirm the measure and grain before averaging.",
+    }
+    return tuple(
+        Recommendation(rec.operation, "caution", guidance[rec.operation], (*rec.evidence, evidence))
+        if rec.operation in guidance and rec.disposition == "recommended" else rec
+        for rec in recommendations
+    )
 
 
 def dataset_warnings(duplicate_count: int | None, row_count: int) -> tuple[Warning, ...]:

@@ -23,6 +23,7 @@ _NANOSECONDS_PER_UNIT = {
     "us": 1_000,
     "ns": 1,
 }
+_SUB_NANOSECOND_DIGITS = {"ps": 12, "fs": 15, "as": 18}
 
 
 class _CircularReferenceError(ValueError):
@@ -38,20 +39,25 @@ def _circular_reference_error(path: str) -> _CircularReferenceError:
 
 
 def _timedelta_iso8601(value: np.timedelta64) -> str | None:
+    """Format a NumPy duration while preserving fixed-unit precision."""
     if np.isnat(value):
         return None
     unit, step = np.datetime_data(value.dtype)
+    ticks = int(value.astype("int64")) * step
+    decimal_places = 9
     if unit in _NANOSECONDS_PER_UNIT:
         # Scaling native ticks as Python integers keeps long durations exact.
-        nanoseconds = int(value.astype("int64")) * step * _NANOSECONDS_PER_UNIT[unit]
+        ticks *= _NANOSECONDS_PER_UNIT[unit]
+    elif unit in _SUB_NANOSECOND_DIGITS:
+        decimal_places = _SUB_NANOSECOND_DIGITS[unit]
     else:
-        nanoseconds = int(value.astype("timedelta64[ns]").astype("int64"))
-        if np.timedelta64(nanoseconds, "ns").astype(value.dtype) != value:
+        ticks = int(value.astype("timedelta64[ns]").astype("int64"))
+        if np.timedelta64(ticks, "ns").astype(value.dtype) != value:
             return pd.Timedelta(value).isoformat()
-    sign = "-" if nanoseconds < 0 else ""
-    seconds, fraction = divmod(abs(nanoseconds), 1_000_000_000)
-    precision = f".{fraction:09d}".rstrip("0") if fraction else ""
-    return f"{sign}PT{seconds}{precision}S"
+    sign = "-" if ticks < 0 else ""
+    seconds, fraction = divmod(abs(ticks), 10**decimal_places)
+    fraction_text = f".{fraction:0{decimal_places}d}".rstrip("0") if fraction else ""
+    return f"{sign}PT{seconds}{fraction_text}S"
 
 
 def _normalize(

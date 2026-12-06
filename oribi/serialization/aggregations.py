@@ -50,7 +50,9 @@ def format_temporal_evidence_condition(ev: Evidence) -> str | None:
 def aggregation_conditions(recommendations: Iterable[Recommendation], role: str) -> str:
     conditions = []
     for rec in recommendations:
-        if any(e.code == "summary_statistic" for e in rec.evidence):
+        if any(e.code in {
+            "summary_statistic", "declared_measure_additivity", "observed_repeated_measure_grain",
+        } for e in rec.evidence):
             conditions.append(rec.rationale)
             continue
         balance_snapshot = any(e.code == "name_balance_snapshot_hint" for e in rec.evidence)

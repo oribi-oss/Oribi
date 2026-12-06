@@ -45,6 +45,7 @@ The capabilities in this section are implemented in the current release. Oribi r
 | Dataset | Row and column counts, duplicate rows when pandas can compare them, and index information |
 | Columns | Missingness, distinct counts, per-column cardinality, numeric summaries, categorical top values, and datetime bounds |
 | Semantic roles | Likely identifiers, measures, dimensions, categories, temporal fields, booleans, text, or unknown columns |
+| Numeric semantic types | Name- or declaration-supported latitude, longitude, counts, identifiers, or summary statistics, independently of the broad role |
 | Keys and grain | Candidate single- and two-column keys, plus an estimate of what one row may represent |
 | Relationships | Observed value relationships within the same DataFrame |
 | Analytical metrics | Evidence-backed SQL metric definitions such as entity counts, additive totals, per-entity averages, and ratios |
@@ -52,6 +53,10 @@ The capabilities in this section are implemented in the current release. Oribi r
 | Warnings | Duplicate rows, missingness, non-unique identifiers, negative, non-finite, or highly skewed measures, high-cardinality categories and text, and possible gaps in regular datetime series |
 
 The `column.cardinality.constancy` field marks a column as constant when at least two non-missing observations share one value. A near-constant column has one value in at least 95% of non-missing rows and at least one exception. The evidence reports counts without including the dominant value. Ambiguous object equality and string-based counting fallbacks do not establish constancy.
+
+Numeric columns can also expose `column.semantic.semantic_type` and `semantic_type_evidence` without changing `column.semantic.role`, aggregation guidance, or metrics. Supported types are `latitude`, `longitude`, `count`, `identifier`, and `summary_statistic`. Name and compatible value-shape hints can support a type: for example, a pair of similarly named coordinate axes within their respective ranges, or a count name such as `population` with non-negative whole values. A name-based result is a hypothesis, not proof of units or business meaning. Validate it against the data source. A type can differ from the broad role, and existing metrics do not use the type to change their behavior.
+
+To supply source knowledge for an opaque column, set `df.attrs["oribi_semantic_types"] = {"field_name": "count"}` before inspection. Declarations are restricted to the supported values above and still require compatible observed values. Declared counts and identifiers must be non-negative whole numbers. Existing `oribi_summary_statistics` declarations can also support the summary type. For a name such as `avg_item_count`, an explicit summary declaration describes the result; without it, the count and summary hints remain unresolved. At least three values must be observed, no more than one quarter may be missing, the values must be finite, and at least two must differ. Count, identifier, coordinate, and summary hints without a declaration need at least three distinct values. For count, identifier, and coordinate hints, when five or fewer distinct values each repeat three times on average, the type is left unresolved. This conservative guard can also withhold a genuine low-range count, which source metadata can clarify; it does not identify every coded category. Named coordinate inference additionally needs a compatible matching axis, at least three jointly observed rows, and excludes known prefixes such as `error`, `delta`, and `has`. Short qualifiers such as `d`, `sd`, and `se` can also be place abbreviations, so this guard can withhold real coordinates. Unrecognized qualifiers and misleading names can still produce false hints. Unsupported declarations, conflicting signals, sparse data, and incompatible domains leave the type unresolved (`None`); a declaration does not override a conflicting name signal. Non-mapping type metadata and keys that do not match a column are ignored. Dictionary and JSON exports add these two fields to the semantic object. Markdown and compact context distinguish name hints from declarations and identify rejected declarations when space allows.
 
 A dimension role is a current inference for reusable low-cardinality values, including some numeric columns. A temporal-gap warning is also current, and only when a datetime column supports a regular cadence. Oribi does not flag individual outlier rows.
 
@@ -64,6 +69,21 @@ Measure names ending in `balance` or `balances`, including `accountBalance`, rec
 Columns named as geographic coordinates (`latitude`, `longitude`, `lat`, `lon`, `lng`, or a compound name ending in one of these) receive no additive total and no negative-value caution, because signed coordinates are expected positions rather than refunds or adjustments. Averages are qualified as rough component-wise centroids that are unreliable across the antimeridian. This is also a name-based hint; confirm the meaning and entity grain. Ordinary additive measures keep their totals and negative-value cautions.
 
 Columns whose names end in `temperature`, optionally followed by a unit (for example `air_temperature`, `temperature_f`, or `Temperature(°C)`), receive no additive total and no negative-value caution, because summed readings are not a meaningful temperature and readings below zero are expected. Mean, median, and range guidance still applies. Abbreviations such as `temp` are ambiguous and are not matched. Confirm the meaning, since this is also a name-based hint.
+
+### Declare limits on measure additivity
+
+When a source documents what each value represents, set `frame.attrs["oribi_measure_additivity"]` before calling `inspect()`. For example:
+
+```python
+frame.attrs["oribi_measure_additivity"] = {
+    "meter_reading": "cumulative",
+    "available_stock": "snapshot",
+    "reported_index": "non_additive",
+    "unmapped_measure": "unknown",
+}
+```
+
+Oribi withholds inferred totals from these measures. Cumulative readings already include earlier activity, so check intervals and resets before calculating changes. Snapshots can be summed across distinct entities at a common as-of time after checking their grain. For `unknown`, confirm the measure's meaning and valid aggregation dimensions before using SUM or MEAN. Declarations qualify aggregation guidance without changing the column role. Existing SUM prohibitions and validated group-summary guidance still apply.
 
 ### When each row already summarizes a group
 
@@ -159,7 +179,7 @@ json_text = context.to_json(include_values=True)
 
 `to_dict`, `to_markdown`, and `to_context` accept the same `include_values` option. `summary()` takes no arguments and never includes sampled values. Treat opt-in output as containing raw data details. Column and index names and aggregates can disclose information, so review context before sharing it, especially when the source is sensitive.
 
-Opt-in text reports quote string category labels to distinguish them from numeric values. Compact reports include category lists when space remains after analytical guidance and evidence.
+Opt-in text reports quote string category labels to distinguish them from numeric values. Compact reports include category lists only when space remains after analytical guidance, evidence, and numeric semantic type details.
 
 Since Oribi 0.2.0, dictionary and JSON exports use `schema_version: "2"`. Update consumers that expect schema version 1 or depend on the previous Markdown or compact text layout. Use `include_values=True` when callers need local samples and bounds in version 2.
 

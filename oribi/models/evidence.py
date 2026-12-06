@@ -28,9 +28,13 @@ class Evidence:
 
 @dataclass(frozen=True)
 class SemanticContext:
+    """Broad role and, when supported, a separate numeric meaning with its basis."""
+
     role: str
     confidence: float
     evidence: tuple[Evidence, ...] = ()
+    semantic_type: str | None = None
+    semantic_type_evidence: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True)
