@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
+from typing import Literal
 
 from ..models.context import ColumnContext
 from ..models.evidence import Evidence, GrainContext, MetricDefinition, RelationshipContext
@@ -1396,6 +1397,68 @@ def _infer_entity_ratios(
     return results
 
 
+_SharedEntityCount = Callable[[str, str, str], int | None]
+
+
+def _entity_coverage(
+    entity: ColumnContext,
+    numerator: ColumnContext,
+    denominator: ColumnContext,
+    entities_without_measure: Mapping[tuple[str, str], int],
+    count_shared_entities: _SharedEntityCount | None,
+    unverified_measures: Mapping[str, str],
+) -> tuple[Evidence, str] | None | Literal[False]:
+    """Check that both ratio inputs describe the same ``entity`` population.
+
+    Returns ``False`` when the inputs share no entity, ``None`` when coverage
+    is complete, and otherwise the evidence and caveat to attach.
+    """
+    unscanned = [
+        col.name for col in (numerator, denominator)
+        if col.name in unverified_measures and col.statistics.missing_count > 0
+    ]
+    if unscanned:
+        caveat = (
+            f"Paired observation coverage for {numerator.name} and {denominator.name} at {entity.name} "
+            "grain was not checked; verify that the measures describe overlapping populations."
+        )
+        return Evidence("measure_entity_coverage_unavailable", caveat, {"entity_column": entity.name}), caveat
+    missing = {
+        col.name: count
+        for col in (numerator, denominator)
+        if (count := entities_without_measure.get((entity.name, col.name)))
+    }
+    if not missing:
+        return None
+    details: dict[str, object] = {"entity_column": entity.name, "entities_without_measure": missing}
+    checked = True
+    # Disjoint coverage is possible only if the missing counts can cover
+    # the entire population. Scan just the candidate pair in that case.
+    if sum(missing.values()) >= entity.statistics.distinct_count:
+        paired_entities = (
+            None if count_shared_entities is None
+            else count_shared_entities(entity.name, numerator.name, denominator.name)
+        )
+        if paired_entities == 0:
+            return False
+        checked = paired_entities is not None
+        if checked:
+            details["paired_entity_count"] = paired_entities
+    gaps = ", ".join(f"{col} missing for {count:,}" for col, count in missing.items())
+    caveat = (
+        f"Paired observation coverage for {numerator.name} and {denominator.name} at {entity.name} "
+        f"grain is incomplete ({gaps}). Confirm the entity population before comparing the totals."
+    )
+    if not checked:
+        caveat += " Entity overlap was not checked."
+    evidence = Evidence(
+        "measure_entity_coverage_incomplete",
+        f"At least one {entity.name} value has no observation for a ratio input.",
+        details,
+    )
+    return evidence, caveat
+
+
 def _build_measure_ratio(
     name: str,
     label: str,
@@ -1405,6 +1468,8 @@ def _build_measure_ratio(
     col_by_name: dict[str, ColumnContext],
     *,
     grain_cols: set[str],
+    entities_without_measure: Mapping[tuple[str, str], int],
+    count_shared_entities: _SharedEntityCount | None,
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
     temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
@@ -1423,13 +1488,15 @@ def _build_measure_ratio(
     ):
         return None
     confidence = _pair_measure_confidence(numerator, denominator, row_count)
+    numerator_observed = _observed_count(numerator, row_count)
+    denominator_observed = _observed_count(denominator, row_count)
     evidence_list = [
         Evidence(
             "additive_measure_ratio",
             f"Both {numerator.name} and {denominator.name} are additive measures",
             {
-                "numerator_observed_count": _observed_count(numerator, row_count),
-                "denominator_observed_count": _observed_count(denominator, row_count),
+                "numerator_observed_count": numerator_observed,
+                "denominator_observed_count": denominator_observed,
             },
         )
     ]
@@ -1478,11 +1545,23 @@ def _build_measure_ratio(
             evidence_list.append(Evidence("measure_pair_coverage_unavailable", caveat))
             ratio_caveats.append(caveat)
         else:
+            numerator_only = numerator_observed - paired_row_count
+            denominator_only = denominator_observed - paired_row_count
             evidence_list.append(Evidence(
                 "measure_pair_coverage",
                 f"Both measures are observed together on {paired_row_count} of {row_count} rows",
-                {"paired_row_count": paired_row_count, "row_count": row_count},
+                {
+                    "paired_row_count": paired_row_count,
+                    "row_count": row_count,
+                    "numerator_only_rows": numerator_only,
+                    "denominator_only_rows": denominator_only,
+                },
             ))
+            if numerator_only or denominator_only:
+                ratio_caveats.append(
+                    f"Paired observation coverage for {numerator.name} and {denominator.name} is incomplete. "
+                    "The SUMs use different rows. Confirm that the measures describe the same population."
+                )
         caveats = _merge_caveats(base_caveats, *ratio_caveats)
     elif num_det is not None and den_det is not None and num_det.name == den_det.name:
         alias = _cte_alias("per", num_det.name)
@@ -1558,6 +1637,18 @@ def _build_measure_ratio(
         sql = f"WITH {', '.join(ctes)} SELECT {float_prefix}{num_select} / NULLIF({den_select}, 0)"
         caveats = _merge_caveats(base_caveats, *extra_caveats)
 
+    # Any deduplicating key is a known entity grain: both inputs must overlap on it,
+    # including when the other input is summed from raw rows.
+    for entity in {det.name: det for det in (num_det, den_det) if det is not None}.values():
+        coverage = _entity_coverage(
+            entity, numerator, denominator, entities_without_measure, count_shared_entities, unverified_measures,
+        )
+        if coverage is False:
+            return None
+        if coverage:
+            evidence_list.append(coverage[0])
+            caveats = _merge_caveats(caveats, coverage[1])
+
     return (
         (0, -confidence, name),
         MetricDefinition(
@@ -1583,6 +1674,8 @@ def _infer_measure_ratios(
     col_by_name: dict[str, ColumnContext],
     *,
     grain_cols: set[str],
+    entities_without_measure: Mapping[tuple[str, str], int],
+    count_shared_entities: _SharedEntityCount | None,
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
     temporal_repeated_by_key: Mapping[tuple[str | None, str], Sequence[TemporalMeasureFact]],
@@ -1629,6 +1722,8 @@ def _infer_measure_ratios(
                 ),
                 col_by_name,
                 grain_cols=grain_cols,
+                entities_without_measure=entities_without_measure,
+                count_shared_entities=count_shared_entities,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
                 temporal_repeated_by_key=temporal_repeated_by_key,
@@ -1662,6 +1757,8 @@ def _infer_measure_ratios(
                 ),
                 col_by_name,
                 grain_cols=grain_cols,
+                entities_without_measure=entities_without_measure,
+                count_shared_entities=count_shared_entities,
                 constant_measures=constant_measures,
                 unverified_measures=unverified_measures,
                 temporal_repeated_by_key=temporal_repeated_by_key,
@@ -1774,6 +1871,7 @@ def _infer_metrics_with_temporal_qualifications(
     metric_grain_skip_reason: str | None = None,
     unchecked_measures: Sequence[tuple[str, str]] = (),
     has_unsupported_repeating_id: bool = False,
+    count_shared_entities: _SharedEntityCount | None = None,
     measure_pair_counts: Sequence[tuple[str, str, int]] = (),
     entities_without_measure: Sequence[tuple[str, str, int]] = (),
     verified_int64_sums: frozenset[str] = frozenset(),
@@ -1895,6 +1993,7 @@ def _infer_metrics_with_temporal_qualifications(
         relationships, additive_measures, frozen_constant_measures,
     )
     declared_pairs = {metric.columns for _, metric in declared_ratios}
+    missing_entities = {(entity, measure): count for entity, measure, count in entities_without_measure}
     candidates: list[_Candidate] = [
         *declared_ratios,
         *_infer_entity_counts(
@@ -1930,9 +2029,7 @@ def _infer_metrics_with_temporal_qualifications(
             unverified_measures=unverified_measures,
             temporal_repeated_by_key=temporal_repeated_by_key,
             unverified_temporal_by_key=unverified_temporal_by_key,
-            entities_without_measure={
-                (entity, measure): count for entity, measure, count in entities_without_measure
-            },
+            entities_without_measure=missing_entities,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),
@@ -1948,6 +2045,8 @@ def _infer_metrics_with_temporal_qualifications(
             additive_measures,
             col_by_name,
             grain_cols=grain_cols,
+            entities_without_measure=missing_entities,
+            count_shared_entities=count_shared_entities,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
             temporal_repeated_by_key=temporal_repeated_by_key,
@@ -1999,6 +2098,7 @@ def infer_metrics(
     metric_grain_skip_reason: str | None = None,
     unchecked_measures: Sequence[tuple[str, str]] = (),
     has_unsupported_repeating_id: bool = False,
+    count_shared_entities: _SharedEntityCount | None = None,
     measure_pair_counts: Sequence[tuple[str, str, int]] = (),
     entities_without_measure: Sequence[tuple[str, str, int]] = (),
     verified_int64_sums: frozenset[str] = frozenset(),
@@ -2024,6 +2124,7 @@ def infer_metrics(
         metric_grain_skip_reason=metric_grain_skip_reason,
         unchecked_measures=unchecked_measures,
         has_unsupported_repeating_id=has_unsupported_repeating_id,
+        count_shared_entities=count_shared_entities,
         measure_pair_counts=measure_pair_counts,
         entities_without_measure=entities_without_measure,
         verified_int64_sums=verified_int64_sums,

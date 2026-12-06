@@ -3,11 +3,10 @@
 import math
 import warnings
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from heapq import nsmallest
 from itertools import groupby
-from statistics import median
 from sys import float_info
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -240,33 +239,91 @@ def _float_sample_skewness(sample: pd.Series) -> float | None:
     return float(cast(Any, rescaled))
 
 
-def _arrow_decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
-    # Translate and scale before conversion to float64 so small differences
-    # survive a large offset and a wide signed range cannot overflow.
-    exact = [Fraction(value) for value in decimals]
-    minimum, maximum = min(decimals), max(decimals)
-    origin = Fraction(minimum)
-    scale = max(abs(origin), abs(Fraction(maximum))) or Fraction(1)
-    centered = pd.Series([float((value - origin) / scale) for value in exact], dtype="float64")
-    deviation = _float_sample_deviation(centered) * float(scale) if len(exact) > 1 else None
+def _interpolate_quartile(ordered: list[int], scale: int, quartile: int) -> float:
+    """Interpolate exact scaled integers at an integer multiple of one quarter."""
+    index, remainder = divmod((len(ordered) - 1) * quartile, 4)
+    lower = ordered[index] * 4
+    if remainder:
+        lower += (ordered[index + 1] - ordered[index]) * remainder
+    return float(Fraction(lower, 4 * scale))
+
+
+# Digits below 1e-400 are far under half the smallest float64 subnormal, so
+# they only matter for exact rounding ties in mean, median, deviation and quantiles.
+# ponytail: rounded away to bound the common denominator; exact ties at that scale
+# are not preserved, and skewness is withheld when the rounding is visible in the
+# spread (for example, a column whose values all sit near 1e-400).
+_MIN_DECIMAL_EXPONENT = -400
+_DECIMAL_FLOOR = Decimal(f"1e{_MIN_DECIMAL_EXPONENT}")
+_MAX_DECIMAL_DENOMINATOR = 10 ** -_MIN_DECIMAL_EXPONENT
+# Rounding errors this many orders below the spread cannot move float64 skewness.
+_SKEWNESS_SPREAD_DIGITS = 20
+
+
+def _decimal_statistics(decimals: list[Decimal], include_quantiles: bool) -> tuple[dict[str, Any], bool]:
+    # Put every value over one common denominator so sums, ordering and
+    # interpolation stay exact in Python integers. Fixed-scale currency has a
+    # single denominator, so this costs one C call and one multiply per value.
+    ratios: list[tuple[int, int] | None] = [
+        value.as_integer_ratio() if value.adjusted() >= _MIN_DECIMAL_EXPONENT else None
+        for value in decimals
+    ]
+    # A tiny value or a long coefficient would make its denominator every row's
+    # scale. Round just those values; finite inputs are below 1e309, so 800
+    # digits always hold the result.
+    deep = [
+        index for index, ratio in enumerate(ratios)
+        if ratio is None or ratio[1] > _MAX_DECIMAL_DENOMINATOR
+    ]
+    rounding_changed_values = False
+    if deep:
+        with localcontext(Context(prec=800)):
+            for index in deep:
+                rounded = decimals[index].quantize(_DECIMAL_FLOOR)
+                rounding_changed_values |= rounded != decimals[index]
+                ratios[index] = rounded.as_integer_ratio()
+    exact_ratios = cast(list[tuple[int, int]], ratios)
+    denominators = {denominator for _, denominator in exact_ratios}
+    scale = math.lcm(*denominators)
+    exact = sorted(numerator * (scale // denominator) for numerator, denominator in exact_ratios)
+    del ratios, exact_ratios  # Free one tuple per row before building the float sample.
+    origin = exact[0]
+    # Translate and scale by the exact span so a large offset cannot round
+    # away small differences before float64 dispersion is computed.
+    span = exact[-1] - origin or 1
+    centered = pd.Series(np.fromiter(((value - origin) / span for value in exact), dtype="float64", count=len(exact)))
+    deviation = None
+    if len(exact) > 1:
+        # The span can exceed float64 even when the deviation is representable.
+        try:
+            deviation = float(Fraction(_float_sample_deviation(centered)) * Fraction(span, scale))
+        except OverflowError:
+            pass
+    median = _interpolate_quartile(exact, scale, 2)
     values: dict[str, Any] = {
-        "minimum": minimum,
-        "maximum": maximum,
-        "mean": float(sum(exact) / len(exact)),
-        "median": float(median(exact)),
-        "standard_deviation": deviation if deviation is not None and math.isfinite(deviation) else None,
+        "minimum": min(decimals),
+        "maximum": max(decimals),
+        "mean": float(Fraction(sum(exact), len(exact) * scale)),
+        "median": median,
+        "standard_deviation": deviation,
     }
     if include_quantiles:
-        # Match the float interpolation used for object-backed decimals.
-        sample = pd.Series([float(value) for value in decimals], dtype="float64")
-        values["quantiles"] = (
-            {str(q): value for q, value in sample.quantile([.25, .5, .75]).items()}
-            if math.isfinite(float(maximum) - float(minimum))
-            else _float_quartiles_without_overflow(sample)
-        )
-    if len(exact) >= 3 and centered.nunique() > 1:
+        values["quantiles"] = {
+            "0.25": _interpolate_quartile(exact, scale, 1),
+            "0.5": median,
+            "0.75": _interpolate_quartile(exact, scale, 3),
+        }
+    # Skewness is scale-free, so values snapped to the rounding grid can report a
+    # confident but wrong shape. Withhold it unless the spread dwarfs that grid.
+    skewness_reliable = not rounding_changed_values or (
+        span * 10 ** -(_MIN_DECIMAL_EXPONENT + _SKEWNESS_SPREAD_DIGITS) >= scale
+    )
+    if len(exact) >= 3 and centered.nunique() > 1 and skewness_reliable:
         values["skewness"] = _float_sample_skewness(centered)
-    return values, any(value.denominator != 1 for value in exact)
+    fractional = denominators != {1} or any(
+        decimals[index] != decimals[index].to_integral_value() for index in deep
+    )
+    return values, fractional
 
 
 def _verify_int64_sum(sample: pd.Series) -> bool:
@@ -296,13 +353,17 @@ def profile_column(
     values: dict[str, Any] = {}
     has_fractional_values = False
     non_finite_count = 0
-    if obs.is_decimal and isinstance(s.dtype, pd.ArrowDtype) and len(non_null):
-        original: list[Decimal] = list(non_null)
+    if obs.is_decimal and len(non_null):
+        original = [value if isinstance(value, Decimal) else Decimal(int(value)) for value in non_null]
         decimals = [value for value in original if math.isfinite(value)]
         obs.finite_count = len(decimals)
         non_finite_count = len(non_null) - obs.finite_count
         if decimals:
-            values, has_fractional_values = _arrow_decimal_statistics(decimals, include_quantiles)
+            values, has_fractional_values = _decimal_statistics(decimals, include_quantiles)
+            if not isinstance(s.dtype, pd.ArrowDtype):
+                # Object-backed bounds have always been float64; keep that public contract.
+                values["minimum"] = float(values["minimum"])
+                values["maximum"] = float(values["maximum"])
         values.update(
             zero_count=sum(value == 0 for value in original),
             negative_count=sum(value < 0 for value in original),
