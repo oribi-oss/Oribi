@@ -311,7 +311,7 @@ def test_camelcase_and_special_column_names_quote_sql_and_render_safely():
     assert by_name["total_gross_revenue"].sql == 'SUM("gross revenue ($)")'
     assert (
         by_name["average_order_value"].sql
-        == 'SUM("gross revenue ($)") / NULLIF(COUNT(DISTINCT orderId), 0)'
+        == 'SUM("gross revenue ($)") / NULLIF(COUNT(DISTINCT "orderId"), 0)'
     )
 
 
@@ -970,6 +970,8 @@ def test_sql_keywords_case_insensitive_quoting():
 def test_sql_col_formatting_with_keywords_and_identifiers():
     assert _sql_col("order_id") == "order_id"
     assert _sql_col("revenue") == "revenue"
+    assert _sql_col("NetAmount") == '"NetAmount"'
+    assert _sql_col("REVENUE") == '"REVENUE"'
     assert _sql_col("select") == '"select"'
     assert _sql_col("SELECT") == '"SELECT"'
     assert _sql_col("Select") == '"Select"'
@@ -978,6 +980,43 @@ def test_sql_col_formatting_with_keywords_and_identifiers():
     assert _sql_col("order") == '"order"'
     assert _sql_col("col with space") == '"col with space"'
     assert _sql_col('col"quote') == '"col""quote"'
+
+
+def test_generated_metrics_quote_mixed_case_and_uppercase_columns():
+    frame = pd.DataFrame(
+        {
+            "OrderID": [1, 1, 2, 2],
+            "LineID": [11, 12, 21, 22],
+            "REVENUE": [10.0, 10.0, 20.0, 20.0],
+        }
+    )
+    context = inspect(frame)
+
+    total = _metric(context, "total_revenue")
+    assert total.columns == ("REVENUE", "OrderID")
+    assert total.sql.startswith("WITH ")
+    assert '"OrderID"' in total.sql
+    assert '"REVENUE"' in total.sql
+    assert _eval_sql(frame[list(total.columns)], total.sql) == 30.0
+
+    order_count = next(
+        metric
+        for metric in context.metrics
+        if metric.kind == "entity_count" and metric.columns == ("OrderID",)
+    )
+    assert order_count.sql == 'COUNT(DISTINCT "OrderID")'
+    assert _eval_sql(frame[list(order_count.columns)], order_count.sql) == 2.0
+
+    revenue_per_order = next(
+        metric
+        for metric in context.metrics
+        if metric.kind == "measure_per_entity"
+        and metric.columns[0] == "REVENUE"
+        and "OrderID" in metric.columns
+    )
+    assert '"OrderID"' in revenue_per_order.sql
+    assert '"REVENUE"' in revenue_per_order.sql
+    assert _eval_sql(frame[list(revenue_per_order.columns)], revenue_per_order.sql) == 15.0
 
 
 def test_metric_sql_preserves_a_trailing_newline_in_column_names():
