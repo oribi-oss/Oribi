@@ -311,7 +311,7 @@ def test_camelcase_and_special_column_names_quote_sql_and_render_safely():
     assert by_name["total_gross_revenue"].sql == 'SUM("gross revenue ($)")'
     assert (
         by_name["average_order_value"].sql
-        == 'SUM("gross revenue ($)") / NULLIF(COUNT(DISTINCT orderId), 0)'
+        == 'SUM("gross revenue ($)") / NULLIF(COUNT(DISTINCT "orderId"), 0)'
     )
 
 
@@ -1823,3 +1823,27 @@ def test_integer_per_entity_average_controls_preserve_fractional_zero_guard_and_
     float_aov = _metric(inspect(float_df), "average_order_value")
     assert float_aov.sql == "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
     assert not any("2^53" in caveat for caveat in float_aov.caveats)
+
+
+def test_sql_col_quotes_mixed_case_identifiers():
+    """Mixed-case column names must be quoted for PostgreSQL compatibility."""
+    assert _sql_col("NetAmount") == '"NetAmount"'
+    assert _sql_col("OrderID") == '"OrderID"'
+    assert _sql_col("customerId") == '"customerId"'
+    assert _sql_col("order_id") == "order_id"
+    assert _sql_col("revenue") == "revenue"
+
+
+def test_generated_sql_quotes_mixed_case_columns():
+    """Generated metric SQL must quote mixed-case column names."""
+    frame = pd.DataFrame({
+        "OrderID": [1, 2, 3],
+        "NetAmount": [1.5, 3.5, 7.5]
+    })
+    context = inspect(frame)
+    by_name = {m.name: m for m in context.metrics}
+    
+    if "average_order_value" in by_name:
+        sql = by_name["average_order_value"].sql
+        assert '"NetAmount"' in sql
+        assert '"OrderID"' in sql
