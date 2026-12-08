@@ -69,6 +69,7 @@ def _pooled_recommendation(
 def summary_recommendations(
     semantic: SemanticContext, spec: Mapping[str, object], column: ColumnObservation,
     session: AnalysisSession, additivity: Mapping[str, object],
+    semantics: Mapping[str, SemanticContext] | None = None,
 ) -> tuple[Recommendation, ...]:
     summary = next((e for e in semantic.evidence if e.code == "summary_statistic"), None)
     if summary is None:
@@ -81,6 +82,13 @@ def summary_recommendations(
         and count in session.observations
         and has_additivity_restriction(additivity.get(count))
     )
+    weight_semantic = semantics.get(count) if semantics and isinstance(count, str) else None
+    identifier_weight = (
+        statistic == "mean" and summary.details["declared"] and isinstance(count, str)
+        and count in session.observations
+        and weight_semantic is not None
+        and weight_semantic.role == "identifier"
+    )
     if statistic == "mean":
         interpretation = (
             "A simple mean weights each group equally. A pooled mean requires comparable "
@@ -88,6 +96,8 @@ def summary_recommendations(
         )
         if restricted_weight:
             interpretation += " The source declares an additivity restriction on the contributing count."
+        if identifier_weight:
+            interpretation += " The declared count column is classified as an identifier rather than a contributing count."
     elif statistic in {"median", "percentile"}:
         interpretation = (
             f"Averages and medians of group {statistic}s describe the groups. Recovering the pooled "
@@ -98,7 +108,7 @@ def summary_recommendations(
 
     pooled = (
         _pooled_recommendation(statistic, evidence, spec, column, session)
-        if summary.details["declared"] and not restricted_weight else None
+        if summary.details["declared"] and not restricted_weight and not identifier_weight else None
     )
     recommendations = [
         Recommendation("SUM", "not_applicable", "Adding group summaries cannot recover an additive total.", evidence),

@@ -161,6 +161,51 @@ def test_pooled_means_respect_source_restrictions_on_contributing_counts(partiti
     assert "additivity restriction" in result.to_context(max_chars=20_000)
 
 
+def test_pooled_means_reject_identifier_columns_as_weights():
+    frame = pd.DataFrame({
+        "region": ["n", "s", "e"],
+        "avg_revenue": [4.0, 10.0, 20.0],
+        "user_id": [101, 205, 410],
+    })
+    frame.attrs["oribi_summary_statistics"] = {
+        "avg_revenue": {
+            "statistic": "mean",
+            "count": "user_id",
+            "partition_by": "region",
+            "comparable": True,
+        },
+    }
+    result = inspect(frame)
+    assert result.get_column("user_id").semantic.role == "identifier"
+    operations = _operations(result, "avg_revenue")
+    assert "WEIGHTED MEAN" not in operations
+    assert operations["SUM"].disposition == "not_applicable"
+    assert operations["MEAN"].disposition == "caution"
+    assert "identifier" in operations["MEAN"].rationale
+    assert "identifier" in result.to_context(max_chars=20_000)
+
+
+@pytest.mark.parametrize("count_col", ["household_count", "n_obs", "col_x"])
+def test_pooled_means_preserve_genuine_and_opaque_positive_whole_counts(count_col):
+    frame = pd.DataFrame({
+        "region": ["n", "s", "e"],
+        "avg_revenue": [4.0, 10.0, 20.0],
+        count_col: [10, 25, 40],
+    })
+    frame.attrs["oribi_summary_statistics"] = {
+        "avg_revenue": {
+            "statistic": "mean",
+            "count": count_col,
+            "partition_by": "region",
+            "comparable": True,
+        },
+    }
+    result = inspect(frame)
+    assert result.get_column(count_col).semantic.role != "identifier"
+    operations = _operations(result, "avg_revenue")
+    assert operations["WEIGHTED MEAN"].disposition == "recommended"
+
+
 def test_distinct_labels_can_still_cover_overlapping_populations():
     # The second household belongs to both groups.
     income = pd.Series([0., 30., 60., 90.])
