@@ -4,6 +4,7 @@ import math
 from collections.abc import Sequence
 from functools import cache
 from itertools import combinations
+from numbers import Real
 from typing import NamedTuple
 
 import numpy as np
@@ -19,6 +20,7 @@ from ..models.evidence import (
     RelationshipContext,
     SemanticContext,
 )
+from .columns import signed_float64_terms_may_overflow, verify_float64_sum
 
 
 def _nunique(series: pd.Series) -> int:
@@ -645,6 +647,33 @@ class MetricGrainFacts(NamedTuple):
     unchecked_measures: tuple[tuple[str, str], ...] = ()
     measure_pair_counts: tuple[tuple[str, str, int], ...] = ()
     entities_without_measure: tuple[tuple[str, str, int], ...] = ()
+    verified_dedup_float64_sums: frozenset[tuple[str, str]] = frozenset()
+
+
+def _should_verify_dedup_float64_sum(col: ColumnContext, dedup_terms: int) -> bool:
+    dtype_lower = col.dtype.lower()
+    if "decimal" in dtype_lower or any(e.code == "decimal_values" for e in col.semantic.evidence):
+        return False
+    is_float = (
+        "float" in dtype_lower
+        or "double" in dtype_lower
+        or any(e.code == "floating_point_type" for e in col.semantic.evidence)
+    )
+    if not is_float or any(w.code == "non_finite_measure_values" for w in col.warnings):
+        return False
+    stats = col.statistics
+    if (
+        not isinstance(stats.minimum, Real)
+        or isinstance(stats.minimum, bool)
+        or not isinstance(stats.maximum, Real)
+        or isinstance(stats.maximum, bool)
+    ):
+        return False
+    min_val = float(stats.minimum)
+    max_val = float(stats.maximum)
+    if not (math.isfinite(min_val) and math.isfinite(max_val)):
+        return False
+    return signed_float64_terms_may_overflow(dedup_terms, max(abs(min_val), abs(max_val)))
 
 
 def detect_metric_grain_facts(
@@ -727,6 +756,7 @@ def detect_metric_grain_facts(
             unchecked_measures[col.name] = "max_relationship_columns"
 
     entity_constant_measures: set[tuple[str, str]] = set()
+    verified_dedup_float64_sums: set[tuple[str, str]] = set()
     partially_covered_measures: set[str] = set()
     entities_without_measure: list[tuple[str, str, int]] = []
     for entity_col in identifiers:
@@ -762,6 +792,9 @@ def detect_metric_grain_facts(
             if not distinct_per_entity.empty and int(distinct_per_entity.max()) == 1:
                 if len(paired) == _col_observed_count(measure_col, row_count):
                     entity_constant_measures.add((entity_col.name, measure_col.name))
+                    if _should_verify_dedup_float64_sum(measure_col, len(distinct_pairs)):
+                        if verify_float64_sum(distinct_pairs[measure_col.name]):
+                            verified_dedup_float64_sums.add((entity_col.name, measure_col.name))
                 else:
                     partially_covered_measures.add(measure_col.name)
 
@@ -815,4 +848,5 @@ def detect_metric_grain_facts(
         tuple(sorted(unchecked_measures.items())),
         measure_pair_counts,
         tuple(entities_without_measure),
+        frozenset(verified_dedup_float64_sums),
     )

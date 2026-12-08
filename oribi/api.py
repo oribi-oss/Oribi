@@ -387,6 +387,8 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         measure_pair_counts=grain_facts.measure_pair_counts,
         entities_without_measure=grain_facts.entities_without_measure,
         verified_int64_sums=frozenset(name for name, obs in observations.items() if obs.int64_sum_verified),
+        verified_float64_sums=frozenset(name for name, obs in observations.items() if obs.float64_sum_verified),
+        verified_dedup_float64_sums=grain_facts.verified_dedup_float64_sums,
         has_unsupported_repeating_id=has_unsupported_repeating_id,
         count_shared_entities=(
             None if exact_row_limit_exceeded

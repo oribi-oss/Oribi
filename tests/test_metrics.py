@@ -1593,6 +1593,145 @@ def test_ratio_accumulator_range_keeps_total_warning_with_compact_sql(deduplicat
     assert evidence.details["accumulator_bits"] == 64
 
 
+@pytest.mark.parametrize("overflowing_column", ["revenue", "profit"])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_float_sum_overflow_guards_totals_averages_and_ratios(overflowing_column, sign):
+    frame = pd.DataFrame({
+        "order_id": [10, 11, 12],
+        "revenue": [1e307, 2e307, 3e307],
+        "profit": [1e307, 2e307, 3e307],
+    })
+    frame[overflowing_column] = [sign * 1e308, sign * 1.1e308, sign * 1.2e308]
+    assert math.isinf(_eval_sql(frame, f"SUM({overflowing_column})"))
+
+    context = inspect(frame)
+    assert all(metric.name != "profit_margin" for metric in context.metrics)
+
+    overflowing_total = _metric(context, f"total_{overflowing_column}")
+    assert overflowing_total.sql == f"SUM({overflowing_column})"
+    assert any("float64 accumulator range" in caveat for caveat in overflowing_total.caveats)
+    evidence = next(e for e in overflowing_total.evidence if e.code == "float64_sum_overflow_risk")
+    assert evidence.details["accumulator_bits"] == 64
+
+    other = "profit" if overflowing_column == "revenue" else "revenue"
+    safe_total = _metric(context, f"total_{other}")
+    assert not any("float64 accumulator range" in caveat for caveat in safe_total.caveats)
+
+    per_entity_name = "average_order_value" if overflowing_column == "revenue" else "profit_per_order"
+    per_entity = _metric(context, per_entity_name)
+    assert math.isinf(_eval_sql(frame, per_entity.sql))
+    assert any("float64 accumulator range" in caveat for caveat in per_entity.caveats)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_float_sum_overflow_catches_signed_cancellation(sign):
+    frame = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "revenue": [sign * 1e308, sign * 1.1e308, -sign * 1e308, -sign * 1.1e308],
+        "profit": [1e307, 2e307, 3e307, 4e307],
+    })
+    # Positive-first row order overflows SQLite's float64 accumulator even though net sum is 0.
+    assert math.isinf(_eval_sql(frame, "SUM(revenue)"))
+
+    context = inspect(frame)
+    assert all(metric.name != "profit_margin" for metric in context.metrics)
+    assert any("float64 accumulator range" in c for c in _metric(context, "total_revenue").caveats)
+    assert any("float64 accumulator range" in c for c in _metric(context, "average_order_value").caveats)
+
+
+@pytest.mark.parametrize(
+    "revenues",
+    [
+        [8e307, 8e307, -8e307, -7e307],
+        [1.5e308, 1e306, 2e306, 3e306],
+        [-1.5e308, -1e306, -2e306, -3e306],
+    ],
+    ids=["signed_safe", "positive_outlier", "negative_outlier"],
+)
+def test_float_sum_overflow_keeps_safe_large_sums(revenues):
+    profits = [1e307, 2e307, 3e307, 4e307]
+    frame = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "revenue": revenues,
+        "profit": profits,
+    })
+    context = inspect(frame, options=ProfileOptions(top_k=0))
+    expected_rev = math.fsum(value * 0.25 for value in revenues) * 4.0
+    expected_prof = math.fsum(value * 0.25 for value in profits) * 4.0
+
+    total = _metric(context, "total_revenue")
+    assert total.sql == "SUM(revenue)"
+    assert total.label == "Total revenue"
+    assert _eval_sql(frame, total.sql) == pytest.approx(expected_rev)
+    assert not any("float64 accumulator range" in c for c in total.caveats)
+
+    aov = _metric(context, "average_order_value")
+    assert aov.label == "Average order value"
+    assert _eval_sql(frame, aov.sql) == pytest.approx(expected_rev / 4.0)
+    assert not any("float64 accumulator range" in c for c in aov.caveats)
+
+    margin = _metric(context, "profit_margin")
+    assert margin.sql == "SUM(profit) / NULLIF(SUM(revenue), 0)"
+    assert margin.label == "Profit margin"
+    assert _eval_sql(frame, margin.sql) == pytest.approx(expected_prof / expected_rev)
+
+
+def test_float_sum_overflow_accounts_for_deduplication_and_bounded_checks():
+    # Raw SUM(revenue) overflows (3 * 1.26e308), but deduplicated order-grain SUM is 1.26e308 (safe).
+    safe_dedup = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(3)],
+        "line_id": list(range(1, 13)),
+        "revenue": [val for val in (1.2e308, 1e306, 2e306, 3e306) for _ in range(3)],
+        "profit": [1e306 * i for i in range(1, 13)],
+    })
+    assert math.isinf(_eval_sql(safe_dedup, "SUM(revenue)"))
+
+    context = inspect(safe_dedup)
+    total = _metric(context, "total_revenue")
+    aov = _metric(context, "average_order_value")
+    margin = _metric(context, "profit_margin")
+    assert "GROUP BY order_id" in total.sql
+    assert "GROUP BY order_id" in aov.sql
+    assert "GROUP BY order_id" in margin.sql
+    assert _eval_sql(safe_dedup, total.sql) == pytest.approx(1.26e308)
+    assert _eval_sql(safe_dedup, aov.sql) == pytest.approx(1.26e308 / 4.0)
+    assert _eval_sql(safe_dedup, margin.sql) == pytest.approx(7.8e307 / 1.26e308)
+    assert not any("float64 accumulator range" in c for c in total.caveats)
+    assert not any("float64 accumulator range" in c for c in aov.caveats)
+
+    # Under bounded checks (max_exact_rows < len), deduplication is skipped so raw SUM overflows.
+    bounded = inspect(safe_dedup, options=ProfileOptions(max_exact_rows=4))
+    assert all(metric.name != "profit_margin" for metric in bounded.metrics)
+    assert any("float64 accumulator range" in c for c in _metric(bounded, "total_revenue").caveats)
+    assert any("float64 accumulator range" in c for c in _metric(bounded, "average_order_value").caveats)
+
+    # When deduplicated order-grain SUM still overflows, totals/AOV carry caveats even in compact context.
+    unsafe_dedup = pd.DataFrame({
+        "order_id": [order for order in range(1, 5) for _ in range(2)],
+        "line_id": list(range(1, 9)),
+        "revenue": [val for val in (1e308, 1.1e308, 1.2e308, 1.3e308) for _ in range(2)],
+        "profit": [1e306 * i for i in range(1, 9)],
+    })
+    unsafe_ctx = inspect(unsafe_dedup)
+    assert all(metric.name != "profit_margin" for metric in unsafe_ctx.metrics)
+    unsafe_total = _metric(unsafe_ctx, "total_revenue")
+    unsafe_aov = _metric(unsafe_ctx, "average_order_value")
+    assert "GROUP BY order_id" in unsafe_total.sql
+    assert math.isinf(_eval_sql(unsafe_dedup, unsafe_total.sql))
+    assert math.isinf(_eval_sql(unsafe_dedup, unsafe_aov.sql))
+    caveat = next(c for c in unsafe_total.caveats if "float64 accumulator range" in c)
+    assert caveat in unsafe_aov.caveats
+    for budget in [*range(100, 1601, 100), 8000]:
+        lines = unsafe_ctx.to_context(max_chars=budget).splitlines()
+        for prefix in ("- total_revenue ", "- average_order_value "):
+            matching = [line for line in lines if line.startswith(prefix)]
+            if matching or budget == 8000:
+                assert len(matching) == 1 and caveat in matching[0]
+        if budget == 8000:
+            profit_line = next(line for line in lines if line.startswith("- total_profit "))
+            assert "float64 accumulator range" not in profit_line
+
+
 def test_large_integer_per_entity_averages_avoid_sqlite_sum_overflow():
     base = 2**62
     step = 2**50

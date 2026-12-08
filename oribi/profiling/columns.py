@@ -2,6 +2,7 @@
 
 import math
 import warnings
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
@@ -343,6 +344,45 @@ def _verify_int64_sum(sample: pd.Series) -> bool:
     return True
 
 
+def signed_float64_terms_may_overflow(terms: int, max_magnitude: float) -> bool:
+    """Conservatively check whether summing ``terms`` floats of ``max_magnitude`` can overflow float64."""
+    if terms <= 1 or max_magnitude <= 0.0:
+        return False
+    safe_limit = float_info.max / (1.0 + (terms - 1) * float_info.epsilon)
+    return max_magnitude > safe_limit / terms
+
+
+def verify_float64_sum(values: Iterable[Any]) -> bool:
+    """Check each sign separately so cancellation cannot hide a float64 partial overflow."""
+    positives: list[float] = []
+    negatives: list[float] = []
+    for raw in values:
+        if pd.isna(raw):
+            continue
+        value = float(raw)
+        if not math.isfinite(value):
+            return False
+        if value > 0.0:
+            positives.append(value)
+        elif value < 0.0:
+            negatives.append(-value)
+    for bucket in (positives, negatives):
+        if len(bucket) <= 1:
+            continue
+        # Scale by an exact power of two so math.fsum cannot hit its internal
+        # intermediate overflow above float_info.max / 2 on safe sums.
+        try:
+            scaled_subtotal = math.fsum(v * 0.25 for v in bucket)
+        except OverflowError:
+            return False
+        if not math.isfinite(scaled_subtotal):
+            return False
+        safe_scaled_limit = (float_info.max * 0.25) / (1.0 + (len(bucket) - 1) * float_info.epsilon)
+        if scaled_subtotal > safe_scaled_limit:
+            return False
+    return True
+
+
 def profile_column(
     obs: ColumnObservation, row_count: int, top_k: int, include_quantiles: bool,
 ) -> tuple[StatisticsContext, bool, int]:
@@ -416,6 +456,15 @@ def profile_column(
                     # preserve small differences and avoid fixed-width overflow.
                     origin = int(minimum)
                     dispersion_sample = sample.map(lambda value: float(int(value) - origin))
+            elif (
+                minimum is not None
+                and maximum is not None
+                and non_finite_count == 0
+                and pd.api.types.is_float_dtype(sample.dtype)
+            ):
+                float_magnitude = max(abs(float(minimum)), abs(float(maximum)))
+                if signed_float64_terms_may_overflow(len(sample), float_magnitude):
+                    obs.float64_sum_verified = verify_float64_sum(sample)
             if len(sample) and pd.api.types.is_float_dtype(sample.dtype):
                 # Mean and median add observations before dividing, so a sum
                 # of huge finite values can overflow even when the center is

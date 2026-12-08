@@ -327,6 +327,7 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             or "pre-sum float64 promotion" in c
             or c.startswith(("Paired observation coverage for ", "Check the time grain of "))
             or "may exceed a signed 64-bit integer accumulator during SUM" in c
+            or "may exceed the IEEE 754 float64 accumulator range during SUM" in c
         )]
         for caveat in required_caveats:
             line += f" · Caveat: {caveat}"

@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
+from sys import float_info
 from typing import Literal
 
 from ..models.context import ColumnContext
@@ -303,6 +304,65 @@ def _integer_sum_may_overflow(
         positive_terms * max(int(stats.maximum), 0) >= _SIGNED_INT64_LIMIT
         or negative_terms * min(int(stats.minimum), 0) < -_SIGNED_INT64_LIMIT
     )
+
+
+def _signed_float64_terms_may_overflow(terms: int, max_magnitude: float) -> bool:
+    if terms <= 1 or max_magnitude <= 0.0:
+        return False
+    safe_limit = float_info.max / (1.0 + (terms - 1) * float_info.epsilon)
+    return max_magnitude > safe_limit / terms
+
+
+def _float_sum_may_overflow(
+    col: ColumnContext,
+    determinant: ColumnContext | None,
+    *,
+    row_count: int,
+    verified_float64_sums: frozenset[str],
+    verified_dedup_float64_sums: frozenset[tuple[str, str]],
+) -> bool:
+    """Bound each sign separately so cancellation cannot hide a float64 partial overflow."""
+    # Deduplicating is also safe when every signed subset of the raw rows fits.
+    if (
+        col.name in verified_float64_sums
+        or (determinant is not None and (determinant.name, col.name) in verified_dedup_float64_sums)
+        or not _is_float_column(col)
+        or _is_decimal_column(col)
+        or any(warning.code == "non_finite_measure_values" for warning in col.warnings)
+    ):
+        return False
+    stats = col.statistics
+    if (
+        not isinstance(stats.minimum, Real)
+        or isinstance(stats.minimum, bool)
+        or not isinstance(stats.maximum, Real)
+        or isinstance(stats.maximum, bool)
+    ):
+        return False
+    min_val = float(stats.minimum)
+    max_val = float(stats.maximum)
+    if not (math.isfinite(min_val) and math.isfinite(max_val)):
+        return False
+
+    observed = _observed_count(col, row_count)
+    term_limit = observed if determinant is None else min(observed, determinant.statistics.distinct_count)
+    positive_terms = negative_terms = term_limit
+    if stats.negative_count is not None:
+        negative_terms = min(negative_terms, stats.negative_count)
+        positive_terms = min(positive_terms, max(observed - stats.negative_count - (stats.zero_count or 0), 0))
+    return (
+        _signed_float64_terms_may_overflow(positive_terms, max(max_val, 0.0))
+        or _signed_float64_terms_may_overflow(negative_terms, max(-min_val, 0.0))
+    )
+
+
+def _float_overflow_evidence_and_caveat(measure_name: str) -> tuple[Evidence, str]:
+    statement = f"{measure_name} may exceed the IEEE 754 float64 accumulator range during SUM."
+    evidence = Evidence(
+        "float64_sum_overflow_risk", statement, {"measure": measure_name, "accumulator_bits": 64},
+    )
+    caveat = f"{statement} Rescale values or use a wider exact numeric accumulator if your SQL engine supports one."
+    return evidence, caveat
 
 
 def _bound_as_exact_int(bound: object) -> int | None:
@@ -719,6 +779,8 @@ def _infer_measure_totals(
     row_count: int,
     has_duplicate_rows: bool,
     verified_int64_sums: frozenset[str],
+    verified_float64_sums: frozenset[str],
+    verified_dedup_float64_sums: frozenset[tuple[str, str]],
 ) -> list[_Candidate]:
     results: list[_Candidate] = []
     for m_col in additive_measures:
@@ -802,6 +864,16 @@ def _infer_measure_totals(
                 caveats,
                 f"{statement} Use a wider exact numeric accumulator if your SQL engine supports one.",
             )
+        if _float_sum_may_overflow(
+            m_col,
+            det_col,
+            row_count=row_count,
+            verified_float64_sums=verified_float64_sums,
+            verified_dedup_float64_sums=verified_dedup_float64_sums,
+        ):
+            float_evidence, float_caveat = _float_overflow_evidence_and_caveat(m_col.name)
+            evidence_list.append(float_evidence)
+            caveats = _merge_caveats(caveats, float_caveat)
         priority_tier = 1 if named_measure else 2
         results.append(
             (
@@ -836,6 +908,8 @@ def _infer_measure_per_entity(
     entities_without_measure: Mapping[tuple[str, str], int],
     row_count: int,
     has_duplicate_rows: bool,
+    verified_float64_sums: frozenset[str],
+    verified_dedup_float64_sums: frozenset[tuple[str, str]],
 ) -> list[_Candidate]:
     order_value_candidates = [
         (rank, m_col.name)
@@ -1044,6 +1118,16 @@ def _infer_measure_per_entity(
             )
             if promotion_caveat is not None:
                 caveats = _merge_caveats(caveats, promotion_caveat)
+            if _float_sum_may_overflow(
+                m_col,
+                det_col,
+                row_count=row_count,
+                verified_float64_sums=verified_float64_sums,
+                verified_dedup_float64_sums=verified_dedup_float64_sums,
+            ):
+                float_evidence, float_caveat = _float_overflow_evidence_and_caveat(m_col.name)
+                evidence.append(float_evidence)
+                caveats = _merge_caveats(caveats, float_caveat)
 
             # The deduplicated branches above group by ``det_col``, so its name
             # must be advertised alongside the measure and entity columns.
@@ -1301,6 +1385,8 @@ def _build_measure_ratio(
     has_duplicate_rows: bool,
     paired_row_count: int | None,
     verified_int64_sums: frozenset[str],
+    verified_float64_sums: frozenset[str],
+    verified_dedup_float64_sums: frozenset[tuple[str, str]],
 ) -> _Candidate | None:
     # SQL sums include infinities even when the numeric profile excludes them.
     # An infinite denominator can otherwise turn a bad input into a plausible zero.
@@ -1336,6 +1422,13 @@ def _build_measure_ratio(
     )
     if any(
         _integer_sum_may_overflow(col, det, row_count=row_count, verified_int64_sums=verified_int64_sums)
+        or _float_sum_may_overflow(
+            col,
+            det,
+            row_count=row_count,
+            verified_float64_sums=verified_float64_sums,
+            verified_dedup_float64_sums=verified_dedup_float64_sums,
+        )
         for col, det in ((numerator, num_det), (denominator, den_det))
     ):
         return None
@@ -1480,6 +1573,8 @@ def _infer_measure_ratios(
     has_duplicate_rows: bool,
     paired_row_counts: Mapping[frozenset[str], int],
     verified_int64_sums: frozenset[str],
+    verified_float64_sums: frozenset[str],
+    verified_dedup_float64_sums: frozenset[tuple[str, str]],
 ) -> list[_Candidate]:
     revenue_cols = sorted(
         (
@@ -1526,6 +1621,8 @@ def _infer_measure_ratios(
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((prof_col.name, rev_col.name))),
                 verified_int64_sums=verified_int64_sums,
+                verified_float64_sums=verified_float64_sums,
+                verified_dedup_float64_sums=verified_dedup_float64_sums,
             )
         )
 
@@ -1559,6 +1656,8 @@ def _infer_measure_ratios(
                 has_duplicate_rows=has_duplicate_rows,
                 paired_row_count=paired_row_counts.get(frozenset((rev_col.name, qty_col.name))),
                 verified_int64_sums=verified_int64_sums,
+                verified_float64_sums=verified_float64_sums,
+                verified_dedup_float64_sums=verified_dedup_float64_sums,
             )
         )
 
@@ -1618,6 +1717,8 @@ def infer_metrics(
     measure_pair_counts: Sequence[tuple[str, str, int]] = (),
     entities_without_measure: Sequence[tuple[str, str, int]] = (),
     verified_int64_sums: frozenset[str] = frozenset(),
+    verified_float64_sums: frozenset[str] = frozenset(),
+    verified_dedup_float64_sums: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[MetricDefinition, ...]:
     """Infer conservative, evidence-backed analytical metric definitions.
 
@@ -1723,6 +1824,8 @@ def infer_metrics(
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
             verified_int64_sums=verified_int64_sums,
+            verified_float64_sums=verified_float64_sums,
+            verified_dedup_float64_sums=verified_dedup_float64_sums,
         ),
         *_infer_measure_per_entity(
             identifiers,
@@ -1737,6 +1840,8 @@ def infer_metrics(
             entities_without_measure=missing_entities,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
+            verified_float64_sums=verified_float64_sums,
+            verified_dedup_float64_sums=verified_dedup_float64_sums,
         ),
         *_infer_entity_ratios(
             relationships,
@@ -1758,6 +1863,8 @@ def infer_metrics(
             has_duplicate_rows=has_duplicate_rows,
             paired_row_counts={frozenset((left, right)): count for left, right, count in measure_pair_counts},
             verified_int64_sums=verified_int64_sums,
+            verified_float64_sums=verified_float64_sums,
+            verified_dedup_float64_sums=verified_dedup_float64_sums,
         ) if candidate[1].columns[:2] not in declared_pairs),
     ]
     if not candidates:
