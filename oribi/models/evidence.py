@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
+MeasureAdditivity = Literal["additive", "semi_additive", "non_additive", "uncertain"]
+
 
 def _freeze(value: Any) -> Any:
     if isinstance(value, Mapping):

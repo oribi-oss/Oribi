@@ -1670,10 +1670,9 @@ def _infer_measure_ratios(
 
 def _declared_count_ratios(
     relationships: Sequence[RelationshipContext],
-    additive_measures: Sequence[ColumnContext],
+    by_name: Mapping[str, ColumnContext],
     constant_measures: frozenset[tuple[str, str]],
 ) -> list[_Candidate]:
-    by_name = {col.name: col for col in additive_measures}
     repeated_measures = {measure for _, measure in constant_measures}
     results: list[_Candidate] = []
     for relation in relationships:
@@ -1756,7 +1755,7 @@ def infer_metrics(
     additive_measures = [
         col for col in columns if is_additive_measure(col) and _observed_count(col, row_count) > 0
     ]
-    if not identifiers and not additive_measures:
+    if not identifiers and not additive_measures and not any(rel.kind == "count_ratio" for rel in relationships):
         return ()
 
     id_names = {col.name for col in identifiers}
@@ -1804,7 +1803,7 @@ def infer_metrics(
             unverified_measures.setdefault(col.name, "unsupported")
 
     declared_ratios = _declared_count_ratios(
-        relationships, additive_measures, frozen_constant_measures,
+        relationships, col_by_name, frozen_constant_measures,
     )
     declared_pairs = {metric.columns for _, metric in declared_ratios}
     missing_entities = {(entity, measure): count for entity, measure, count in entities_without_measure}

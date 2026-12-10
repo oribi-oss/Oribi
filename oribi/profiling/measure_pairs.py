@@ -67,7 +67,7 @@ def _whole_counts(observation: ColumnObservation, rows: int) -> list[int] | None
 def declared_measure_relationships(
     session: AnalysisSession,
     *,
-    additive_names: set[str],
+    ratio_candidates: set[str],
     max_rows: int,
     max_pairs: int,
     max_grain_columns: int,
@@ -93,7 +93,7 @@ def declared_measure_relationships(
     for pair in pairs.values():
         if pair is None:
             continue
-        if pair.kind == "count_ratio" and not {pair.numerator, pair.denominator} <= additive_names:
+        if pair.kind == "count_ratio" and not {pair.numerator, pair.denominator} <= ratio_candidates:
             continue
         if not session.has_unique_partition(pair.grain):
             continue

@@ -349,7 +349,7 @@ def to_markdown(context: Any, *, include_values: bool = False) -> str:
         aggregations = [
             rec
             for rec in col.recommendations
-            if rec.disposition in {"recommended", "caution"}
+            if rec.disposition == "recommended"
         ]
         operations = (
             ", ".join(rec.operation for rec in aggregations) or "None"
@@ -360,6 +360,11 @@ def to_markdown(context: Any, *, include_values: bool = False) -> str:
         lines.append(
             f"- Recommended aggregations: {operations}{_md(conditions)}"
         )
+        conditional = [rec for rec in col.recommendations if rec.disposition == "caution"]
+        if conditional:
+            operations = ", ".join(rec.operation for rec in conditional)
+            conditions = aggregation_conditions(conditional, col.semantic.role)
+            lines.append(f"- Conditional aggregations: {operations}{_md(conditions)}")
 
         useful = [
             rec.operation

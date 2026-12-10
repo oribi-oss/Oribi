@@ -549,6 +549,7 @@ def detect_temporal_measure_grain(
     *,
     max_rows: int,
     max_columns: int,
+    declared_count_names: frozenset[str] = frozenset(),
 ) -> dict[str, Evidence]:
     """Find repeated measurements that could belong to a coarser time grain."""
     row_count = len(frame)
@@ -563,7 +564,8 @@ def detect_temporal_measure_grain(
         col.name for col in columns
         if 1 < col.statistics.distinct_count < _col_observed_count(col, row_count)
         and col.semantic.role == "measure"
-        and any(rec.operation == "SUM" and rec.disposition == "recommended" for rec in col.recommendations)
+        and (col.name in declared_count_names
+             or any(rec.operation == "SUM" and rec.disposition == "recommended" for rec in col.recommendations))
     )
     evidence: dict[str, Evidence] = {}
     unchecked: dict[str, str] = {}
@@ -683,6 +685,7 @@ def detect_metric_grain_facts(
     *,
     max_rows: int = 100_000,
     max_columns: int = 40,
+    declared_count_names: frozenset[str] = frozenset(),
 ) -> MetricGrainFacts:
     """Collect entity-grain measure constancy, determinant, and multi-parent facts.
 
@@ -724,7 +727,8 @@ def detect_metric_grain_facts(
             for col in columns
             if col.semantic.role == "measure"
             and _col_observed_count(col, row_count) > 0
-            and any(rec.operation == "SUM" and rec.disposition == "recommended" for rec in col.recommendations)
+            and (col.name in declared_count_names
+                 or any(rec.operation == "SUM" and rec.disposition == "recommended" for rec in col.recommendations))
         ),
         key=lambda col: col.name,
     )

@@ -10,6 +10,7 @@ from .evidence import (
     ColumnRelationshipContext,
     GrainContext,
     KeyCandidate,
+    MeasureAdditivity,
     MetricDefinition,
     Recommendation,
     RelationshipContext,
@@ -31,6 +32,7 @@ class ColumnContext:
     cardinality: CardinalityContext | None = None
     relationships: tuple[ColumnRelationshipContext, ...] = ()
     categories: CategoricalContext | None = None
+    additivity: MeasureAdditivity | None = None
 
 
 @dataclass(frozen=True)

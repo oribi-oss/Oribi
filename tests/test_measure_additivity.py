@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+
 import pandas as pd
 import pytest
 
@@ -79,8 +82,12 @@ def test_running_total_panel_requires_verified_grain_and_varying_increase_per_en
     else:
         frame = frame.rename(columns={name: "revenue"})
         name = "revenue"
-    total = _ops(inspect(frame), name)["SUM"]
-    assert total.disposition == "recommended"
+    result = inspect(frame)
+    total = _ops(result, name)["SUM"]
+    assert total.disposition == ("recommended" if variation == "unlabeled" else "caution")
+    if variation != "unlabeled":
+        assert result.get_column(name).additivity == "uncertain"
+        assert all(name not in metric.columns for metric in result.metrics)
     assert all(e.code != "observed_running_total" for e in total.evidence)
 
 
@@ -103,9 +110,15 @@ def test_running_total_inference_requires_usable_time_and_label(variation):
         frame.loc[2, name] = 12.5
     elif variation == "source":
         frame.attrs["oribi_measure_additivity"] = {name: "non_additive"}
-    total = _ops(inspect(frame, options=options), name)["SUM"]
+    result = inspect(frame, options=options)
+    total = _ops(result, name)["SUM"]
     assert all(e.code != "observed_running_total" for e in total.evidence)
-    assert total.disposition == ("not_applicable" if variation == "source" else "recommended")
+    assert total.disposition == {
+        "source": "not_applicable",
+        "unlabeled": "recommended",
+    }.get(variation, "caution")
+    if variation != "unlabeled":
+        assert all(name not in metric.columns for metric in result.metrics)
 
 
 @pytest.mark.parametrize(("declaration", "disposition", "excerpt"), [
@@ -120,6 +133,7 @@ def test_declared_additivity_withholds_totals_and_explains_exports(declaration, 
         "opaque_reading": [1.25, 2.5, 3.75, 5.0],
         "quantity": [4, 6, 2, 7],
     })
+    frame.attrs["oribi_measure_additivity"] = {"opaque_reading": "additive"}
     baseline = inspect(frame)
     assert _ops(baseline, "opaque_reading")["SUM"].disposition == "recommended"
     assert any(metric.columns == ("opaque_reading",) for metric in baseline.metrics)
@@ -141,7 +155,7 @@ def test_declared_additivity_withholds_totals_and_explains_exports(declaration, 
     assert excerpt in result.to_context(max_chars=20_000)
 
 
-@pytest.mark.parametrize("metadata", [None, [], {"amount": ["snapshot"]}, {"amount": "additive"}])
+@pytest.mark.parametrize("metadata", [None, [], {"amount": ["snapshot"]}, {"amount": "unsupported"}])
 def test_malformed_or_unrecognized_declarations_preserve_existing_output(metadata):
     frame = pd.DataFrame({"amount": [1.25, 2.5, 3.75]})
     expected = inspect(frame).to_dict()
@@ -205,3 +219,114 @@ def test_counter_is_excluded_from_heuristic_and_declared_ratios():
     result = inspect(frame)
     assert all("revenue" not in metric.columns for metric in result.metrics)
     assert all(relation.kind != "count_ratio" for relation in result.relationships)
+
+
+@pytest.mark.parametrize("dtype", ["object", "float64"])
+@pytest.mark.parametrize(("name", "additivity", "disposition"), [
+    ("sales_price_usd", "non_additive", "not_applicable"),
+    ("return_rate", "non_additive", "not_applicable"),
+    ("defect_percentage", "non_additive", "not_applicable"),
+    ("coverage_ratio", "non_additive", "not_applicable"),
+    ("profit_margin", "non_additive", "not_applicable"),
+    ("max_latency", "non_additive", "not_applicable"),
+    ("inventory_quantity", "semi_additive", "caution"),
+    ("ending_balance_usd", "semi_additive", "caution"),
+    ("signal", "uncertain", "caution"),
+])
+def test_numeric_meaning_and_additivity_are_independent_of_storage(name, additivity, disposition, dtype):
+    frame = pd.DataFrame({
+        "transaction_id": [11, 13, 17, 21],
+        "recorded_at": pd.date_range("2026-01-01", periods=4),
+        name: pd.Series([0.2, 0.8, 0.4, 0.6], dtype=dtype),
+    })
+    result = inspect(frame)
+    column = result.get_column(name)
+    assert column.semantic.role == "measure"
+    assert column.additivity == additivity
+    assert _ops(result, name)["SUM"].disposition == disposition
+    assert _ops(result, name)["MEAN"].disposition == "caution"
+    assert all(name not in metric.columns for metric in result.metrics)
+    exported, = [col for col in result.to_dict()["columns"] if col["name"] == name]
+    assert exported["additivity"] == additivity
+
+
+@pytest.mark.parametrize("dtype", ["object", "float64"])
+def test_transaction_flows_generate_executable_totals_alongside_uncertain_measures(dtype):
+    frame = pd.DataFrame({
+        "transaction_id": [11, 13, 17, 21],
+        "quantity": pd.Series([2., 1., 4., 3.], dtype=dtype),
+        "transaction_amount": pd.Series([7.5, None, -1.5, 13.0], dtype=dtype),
+        "reading": pd.Series([0.2, None, 0.4, 0.6], dtype=dtype),
+    })
+    result = inspect(frame)
+    assert result.get_column("reading").additivity == "uncertain"
+    assert all("reading" not in metric.columns for metric in result.metrics)
+    with closing(sqlite3.connect(":memory:")) as db:
+        frame.to_sql("dataset", db, index=False)
+        for name, expected in (("quantity", 10), ("transaction_amount", 19.0)):
+            assert result.get_column(name).additivity == "additive"
+            metric, = [metric for metric in result.metrics if metric.name == f"total_{name}"]
+            assert db.execute(f"SELECT {metric.sql} FROM dataset").fetchone() == (expected,)
+
+    for report in (result.to_markdown(), result.to_context(max_chars=15_000)):
+        assert "Conditional aggregations: SUM" in report
+        assert "Confirm additivity across the intended dimensions" in report
+        assert "SUM(reading)" not in report
+
+
+def test_counter_requires_time_order_and_never_defaults_to_a_sum():
+    name = "daily_cumulative_amount_usd"
+    frame = _time_series(name)
+    verified = inspect(frame).get_column(name)
+    assert verified.additivity == "non_additive"
+    assert any(e.code == "observed_running_total" for rec in verified.recommendations for e in rec.evidence)
+
+    frame.loc[2, name] = 2.0  # A possible reset leaves the counter interpretation unverified.
+    result = inspect(frame)
+    assert result.get_column(name).additivity == "uncertain"
+    assert _ops(result, name)["SUM"].disposition == "caution"
+    assert all(name not in m.columns for m in result.metrics)
+
+
+def test_scoped_count_declaration_preserves_ratio_without_enabling_generic_totals():
+    frame = pd.DataFrame({
+        "area": ["north", "south", "east"],
+        "occupied": [2., 12., 6.],
+        "available": [4., 16., 10.],
+    })
+    frame.attrs["oribi_measure_pairs"] = [{
+        "kind": "count_ratio",
+        "numerator": "occupied",
+        "denominator": "available",
+        "numerator_unit": "rooms",
+        "denominator_unit": "rooms",
+        "partition_by": "area",
+        "comparable": True,
+    }]
+    result = inspect(frame)
+    assert result.get_column("occupied").additivity == "uncertain"
+    assert result.get_column("available").additivity == "uncertain"
+    relationship, = [rel for rel in result.relationships if rel.kind == "count_ratio"]
+    metric, = result.metrics
+    assert metric.kind == "measure_ratio"
+    assert metric.evidence == relationship.evidence
+    with closing(sqlite3.connect(":memory:")) as db:
+        frame.to_sql("dataset", db, index=False)
+        assert db.execute(f"SELECT {metric.sql} FROM dataset").fetchone()[0] == pytest.approx(20 / 30)
+
+
+def test_count_meaning_alone_does_not_establish_additivity():
+    frame = pd.DataFrame({
+        "recorded_at": pd.date_range("2026-01-01", periods=4),
+        "event_count": [1, 3, 4, 7],
+        "active_user_count": [12, 16, 18, 22],
+        "unique_event_count": [2, 5, 8, 9],
+    })
+    result = inspect(frame)
+    assert result.get_column("event_count").additivity == "additive"
+    for name in ("active_user_count", "unique_event_count"):
+        column = result.get_column(name)
+        assert column.semantic.semantic_type == "count"
+        assert column.additivity == "uncertain"
+        assert all(name not in metric.columns for metric in result.metrics)
+    assert any(metric.sql == "SUM(event_count)" for metric in result.metrics)

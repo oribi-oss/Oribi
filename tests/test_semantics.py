@@ -734,7 +734,9 @@ def test_object_floats_match_float64_measure_semantics(values):
     assert object_col.semantic == float_col.semantic
     assert object_col.statistics.missing_count == float_col.statistics.missing_count == values.count(None)
     assert object_ctx.grain.columns == float_ctx.grain.columns == ()
-    assert [m.name for m in object_ctx.metrics] == [m.name for m in float_ctx.metrics] == ["total_reading"]
+    assert object_col.additivity == float_col.additivity == "uncertain"
+    assert object_col.recommendations == float_col.recommendations
+    assert object_ctx.metrics == float_ctx.metrics == ()
 
 
 def test_object_integers_keep_dimension_role():

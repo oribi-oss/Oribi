@@ -8,9 +8,10 @@ from ..models.profile import StatisticsContext
 _MIN_ROLE_SCORE = 0.55
 _AMBIGUITY_MARGIN = 0.12
 _MEASURE_NAME_TOKENS = {
-    "amount", "balance", "charge", "cost", "discount", "fee",
-    "margin", "price", "profit", "qty", "quantity", "revenue",
-    "salary", "sales", "spend", "subtotal", "tax", "total",
+    "amount", "balance", "balances", "charge", "cost", "count", "counts", "discount", "fee",
+    "headcount", "inventory", "margin", "pct", "percent", "percentage", "population",
+    "price", "profit", "qty", "quantity", "rate", "ratio", "revenue",
+    "salary", "sales", "spend", "stock", "subtotal", "tax", "total",
 }
 _LABEL_NAME_TOKENS = {
     "band", "bands", "bin", "bins", "bucket", "buckets", "category", "categories",
@@ -45,6 +46,14 @@ def column_name_words(name: str) -> list[str]:
 
 def has_explicit_identifier_name(words: list[str]) -> bool:
     return "id" in words or (len(words) >= 2 and words[-1] == "key")
+
+
+def has_running_total_name(words: list[str]) -> bool:
+    subject = words[:words.index("by")] if "by" in words else words
+    return not {"cumulative", "counter", "ytd", "mtd", "qtd"}.isdisjoint(subject) or any(
+        pair in {("running", "total"), ("to", "date")}
+        for pair in zip(subject, subject[1:], strict=False)
+    )
 
 
 def _named_summary_statistic(subject: list[str], quantitative_values: bool) -> str | None:

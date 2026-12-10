@@ -435,8 +435,9 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         s = col.statistics
         aggregations = [
             rec for rec in col.recommendations
-            if rec.disposition in {"recommended", "caution"}
+            if rec.disposition == "recommended"
         ]
+        conditional = [rec for rec in col.recommendations if rec.disposition == "caution"]
         label = _compact_column_label(col.name)
         fields: list[_ContextLine] = [
             "",
@@ -450,9 +451,14 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         operations = _format_aggregations(rec.operation for rec in aggregations)
         conditions = aggregation_conditions(aggregations, col.semantic.role)
         aggregation_line = f"Aggregations: {operations}{' '.join(conditions.splitlines())}"
+        if conditional:
+            operations = _format_aggregations(rec.operation for rec in conditional)
+            conditions = aggregation_conditions(conditional, col.semantic.role)
+            conditional_line = f"Conditional aggregations: {operations}{' '.join(conditions.splitlines())}"
+            aggregation_line = f"{aggregation_line} | {conditional_line}" if aggregations else conditional_line
         agg_basis = list(dict.fromkeys(
             " ".join(evidence.statement.split())
-            for rec in aggregations for evidence in rec.evidence
+            for rec in (*aggregations, *conditional) for evidence in rec.evidence
         ))
         if agg_basis:
             fields.append(_OptionalText(aggregation_line, evidence=f"\nAggregation basis: {' · '.join(agg_basis[:2])}"))
@@ -471,12 +477,12 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         if inappropriate:
             inappropriate_line = f"Inappropriate aggregations: {_format_aggregations(rec.operation for rec in inappropriate)}"
             fields.append(inappropriate_line)
-        if aggregations or inappropriate:
+        if aggregations or conditional or inappropriate:
             # Keep the restrictions and qualifications attached when space is tight.
-            operations_line = aggregation_line if aggregations else ""
+            operations_line = aggregation_line if aggregations or conditional else ""
             if inappropriate:
                 operations_line = f"{operations_line} | {inappropriate_line}" if operations_line else inappropriate_line
-            guidance.append((bool(inappropriate) or any(rec.disposition == "caution" for rec in aggregations),
+            guidance.append((bool(inappropriate or conditional),
                              f"- {label}: {operations_line}"))
         optional_values = ""
         if include_values and col.categories is not None:

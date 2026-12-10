@@ -146,13 +146,12 @@ def test_repeated_temporal_measure_qualifies_sum_in_all_exports():
     assert evidence.details["agreeing_timestamps"] == 4
     assert evidence.details["agreeing_rows"] == 8
     assert all(rel.kind != "measure_at_grain" for rel in column.relationships)
-    metric, = [item for item in context.metrics if item.name == "total_traffic_volume"]
-    assert metric.sql == "SUM(traffic_volume)"
-    assert recommendation.rationale in metric.caveats
+    assert column.additivity == "uncertain"
+    assert all("traffic_volume" not in metric.columns for metric in context.metrics)
     assert "SUM may double-count copied readings" in context.to_json()
     assert "SUM may double-count copied readings" in context.to_markdown()
     compact = context.to_context(max_chars=2_000)
-    assert "SUM(traffic_volume)" in compact
+    assert "SUM(traffic_volume)" not in compact
     assert "SUM may double-count copied readings" in compact
 
 

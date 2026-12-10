@@ -10,7 +10,7 @@ import pandas as pd
 
 from .exceptions import InvalidInputError
 from .models.context import ColumnContext, DatasetContext
-from .models.evidence import CategoricalContext, Warning
+from .models.evidence import CategoricalContext, RelationshipContext, Warning
 from .models.profile import DatasetProfile, IndexContext
 from .profiling.cardinality import profile_cardinality
 from .profiling.columns import profile_column
@@ -27,8 +27,18 @@ from .profiling.temporal import temporal_gap_warnings
 from .reasoning.keys import detect_keys
 from .reasoning.metrics import infer_metrics, is_additive_measure
 from .reasoning.numeric_semantic import infer_numeric_types
-from .reasoning.rules import dataset_warnings, qualify_repeated_measure_aggregations, reason_column
-from .reasoning.semantic import column_name_words, has_explicit_identifier_name, infer_semantic
+from .reasoning.rules import (
+    dataset_warnings,
+    has_additivity_restriction,
+    qualify_repeated_measure_aggregations,
+    reason_column,
+)
+from .reasoning.semantic import (
+    column_name_words,
+    has_explicit_identifier_name,
+    has_running_total_name,
+    infer_semantic,
+)
 from .reasoning.summaries import summary_recommendations
 
 
@@ -129,12 +139,7 @@ def _running_total_grains(
     for name, obs in observations.items():
         if obs.logical_type != "numeric" or obs.finite_count != row_count or obs.distinct_count < 2:
             continue
-        words = column_name_words(name)
-        if words and (
-            "cumulative" in (words[0], words[-1])
-            or words[:2] == ["running", "total"]
-            or words[-2:] == ["running", "total"]
-        ):
+        if has_running_total_name(column_name_words(name)):
             candidates.append(obs)
     if not candidates:
         return {}
@@ -294,7 +299,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     columns = []
     for name in names:
         obs = observations[name]
-        recommendations, warnings = reason_column(
+        recommendations, warnings, measure_additivity = reason_column(
             name, obs.logical_type, semantics[name], stats[name], nrows,
             summary_guidance=summary_recommendations(
                 semantics[name], summary_specs.get(name, {}), obs, session, additivity, semantics,
@@ -329,6 +334,7 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
             cardinalities[name],
             column_relationships.get(name, ()),
             categories,
+            measure_additivity,
         ))
     global_warnings = list(dataset_warnings(duplicates, nrows))
     for col in columns:
@@ -345,22 +351,20 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
         and column.statistics.distinct_count < cardinalities[column.name].observed_count
         for column in columns
     )
-    grain_facts = detect_metric_grain_facts(
-        df,
-        metric_columns,
-        relationships,
-        max_rows=options.max_exact_rows,
-        max_columns=options.max_relationship_columns,
-    )
+    declared_relationships: tuple[RelationshipContext, ...] = ()
     if "oribi_measure_pairs" in df.attrs:
-        repeated_measures = {measure for _, measure in grain_facts.entity_constant_measures}
-        relationships += declared_measure_relationships(
+        # A validated count pair establishes disjointness for its own partition.
+        # This evidence supports the ratio without enabling unrelated totals.
+        declared_relationships = declared_measure_relationships(
             session,
-            additive_names={
+            ratio_candidates={
                 column.name for column in metric_columns
                 if is_additive_measure(column)
-                and column.name not in repeated_measures
-                and column.name not in grain_facts.partially_covered_measures
+                or (
+                    column.additivity == "uncertain"
+                    and not has_additivity_restriction(additivity.get(column.name))
+                    and not has_running_total_name(column_name_words(column.name))
+                )
             },
             max_rows=options.max_exact_rows,
             max_pairs=min(
@@ -369,8 +373,32 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
             ),
             max_grain_columns=options.max_key_columns,
         )
-    metrics = infer_metrics(
+    declared_count_names = frozenset(
+        name for relation in declared_relationships if relation.kind == "count_ratio"
+        for name in (relation.source_column, relation.target_column)
+    )
+    grain_facts = detect_metric_grain_facts(
+        df,
         metric_columns,
+        relationships,
+        max_rows=options.max_exact_rows,
+        max_columns=options.max_relationship_columns,
+        declared_count_names=declared_count_names,
+    )
+    temporal_evidence = detect_temporal_measure_grain(
+        df, metric_columns, max_rows=options.max_exact_rows,
+        max_columns=options.max_relationship_columns,
+        declared_count_names=declared_count_names,
+    )
+    repeated_names = {measure for _, measure in grain_facts.entity_constant_measures}
+    blocked_counts = repeated_names | grain_facts.partially_covered_measures | temporal_evidence.keys()
+    relationships += tuple(
+        relation for relation in declared_relationships
+        if relation.kind != "count_ratio"
+        or {relation.source_column, relation.target_column}.isdisjoint(blocked_counts)
+    )
+    metrics = infer_metrics(
+        [column for column in metric_columns if column.name not in temporal_evidence],
         grain=grain,
         relationships=relationships,
         row_count=nrows,
@@ -401,45 +429,36 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     for index, column in enumerate(columns):
         if column.name not in repeated_measures:
             continue
+        entities = tuple(entities_by_measure.get(column.name, ()))
         columns[index] = replace(
             column,
+            additivity="uncertain" if not entities and column.additivity == "additive" else column.additivity,
             recommendations=qualify_repeated_measure_aggregations(
-                column.recommendations, tuple(entities_by_measure.get(column.name, ())),
+                column.recommendations, entities,
             ),
             # The observed repetition weakens the row-grain interpretation
             # without establishing the true grain of the measure.
             relationships=tuple(rel for rel in column.relationships if rel.kind != "measure_at_grain"),
         )
-    temporal_evidence = detect_temporal_measure_grain(
-        df, metric_columns, max_rows=options.max_exact_rows,
-        max_columns=options.max_relationship_columns,
-    )
     for index, column in enumerate(columns):
         finding = temporal_evidence.get(column.name)
         if finding is not None:
             columns[index] = replace(
                 column,
+                additivity="uncertain",
                 recommendations=tuple(
-                    replace(rec, disposition="caution", rationale=finding.statement,
-                            evidence=(*rec.evidence, finding))
-                    if rec.operation == "SUM" and rec.disposition == "recommended" else rec
+                    replace(
+                        rec,
+                        disposition="caution",
+                        rationale=finding.statement if rec.operation == "SUM" else
+                        "A raw-row mean can overweight repeated timestamps. Confirm the measure's time grain before averaging.",
+                        evidence=(*rec.evidence, finding),
+                    )
+                    if rec.operation in {"SUM", "MEAN"} and rec.disposition in {"recommended", "caution"} else rec
                     for rec in column.recommendations
                 ),
                 relationships=tuple(rel for rel in column.relationships if rel.kind != "measure_at_grain"),
             )
-    if temporal_evidence:
-        adjusted_metrics = []
-        for metric in metrics:
-            # A validated source declaration already establishes a disjoint grain.
-            if not any(record.code == "declared_count_pair" for record in metric.evidence):
-                findings = tuple(temporal_evidence[name] for name in metric.columns if name in temporal_evidence)
-                if findings:
-                    metric = replace(
-                        metric, evidence=(*metric.evidence, *findings),
-                        caveats=(*metric.caveats, *(item.statement for item in findings)),
-                    )
-            adjusted_metrics.append(metric)
-        metrics = tuple(adjusted_metrics)
     return DatasetContext(
         profile=DatasetProfile(
             nrows, ncols, duplicates, duplicate_rate, _profile_index(df),

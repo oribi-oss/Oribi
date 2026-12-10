@@ -233,10 +233,12 @@ def test_context_preserves_aggregations_when_only_evidence_exceeds_budget():
 def test_truncated_context_keeps_qualified_operations_and_warnings():
     import pandas as pd
 
-    context = inspect(pd.DataFrame({
+    frame = pd.DataFrame({
         "account_id": ["a", "a", "b", None],
         **{f"measure_{i:02}": [10.0, 20.0, 40.0, 90.0] for i in range(17)},
-    }))
+    })
+    frame.attrs["oribi_measure_additivity"] = {f"measure_{i:02}": "additive" for i in range(17)}
+    context = inspect(frame)
     rendered = context.to_context()
     assert len(rendered) <= 8000
     assert rendered.endswith("[Context truncated.]")
@@ -546,6 +548,7 @@ def test_markdown_renders_column_names_as_literal_text():
             "order_id": list("aabbccdd"),
         }
     )
+    frame.attrs["oribi_measure_additivity"] = {"a*b": "additive"}
     full_markdown = inspect(frame).to_markdown()
     # Metric SQL is code and is shown verbatim (#236); the rules below are for display text.
     markdown = _without_metric_sql(full_markdown)
@@ -1337,6 +1340,7 @@ def test_markdown_keeps_a_newline_inside_a_quoted_sql_identifier():
 )
 def test_markdown_shows_metric_sql_verbatim(name, expected_sql):
     frame = pd.DataFrame({name: [1.5, 2.5, 3.5], "other": [1, 2, 3]})
+    frame.attrs["oribi_measure_additivity"] = {name: "additive"}
     context = inspect(frame)
     metric = next(m for m in context.metrics if m.columns == (name,))
     assert metric.sql == expected_sql

@@ -2,9 +2,21 @@
 
 from typing import TypeGuard
 
-from ..models.evidence import Evidence, Recommendation, SemanticContext, Warning
+from ..models.evidence import Evidence, MeasureAdditivity, Recommendation, SemanticContext, Warning
 from ..models.profile import StatisticsContext
-from .semantic import column_name_words
+from .semantic import column_name_words, has_running_total_name
+
+_FLOW_TOKENS = {
+    "amount", "charge", "cost", "discount", "fee", "freight", "payment", "profit",
+    "qty", "quantity", "refund", "refunds", "revenue", "sales", "spend", "subtotal", "surcharge",
+    "tax", "deposit",
+}
+_QUANTITY_FLOW_TOKENS = {"sold", "shipped", "produced", "consumed", "delivered", "purchased"}
+_EVENT_COUNT_TOKENS = {"event", "occurrence", "transaction", "shipment", "arrival", "departure"}
+_SNAPSHOT_TOKENS = {"balance", "balances", "headcount", "inventory", "stock", "population"}
+_SNAPSHOT_CHANGE_TOKENS = _QUANTITY_FLOW_TOKENS | {
+    "adjustment", "change", "delta", "movement", "revenue", "sales",
+}
 
 _NON_ADDITIVE_TOKENS = {
     "average", "avg", "cagr", "ctr", "median", "per", "pct", "percent", "percentage", "percentages",
@@ -87,8 +99,9 @@ def reason_column(
     *, summary_guidance: tuple[Recommendation, ...] = (), non_finite_count: int = 0,
     declared_additivity: object = None,
     running_total_grain: tuple[str, str | None] | None = None,
-) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
-    """Build guidance with name-based qualifications for derived measures and balance snapshots."""
+) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...], MeasureAdditivity | None]:
+    """Classify aggregation separately from the broad column role."""
+    additivity: MeasureAdditivity | None = None
     recommendations: list[Recommendation] = []
     warnings: list[Warning] = []
     high_cardinality_text = logical_type == "text" and semantic.role not in {"identifier", "temporal"} and stats.distinct_count > 100
@@ -96,7 +109,7 @@ def reason_column(
     if stats.missing_rate >= .2:
         warnings.append(Warning("high_missingness", "medium", "High missingness", f"{name} is missing {stats.missing_rate:.1%} of its values.", (Evidence("missing_rate", f"{stats.missing_count} of values are missing", {"missing_count": stats.missing_count, "missing_rate": stats.missing_rate}),), "Analyses using this column may exclude many rows.", "Check whether missing values have a meaningful interpretation."))
     if stats.distinct_count == 0:
-        return (), tuple(warnings)
+        return (), tuple(warnings), additivity
     if semantic.role == "identifier":
         is_repeated = stats.distinct_count < row_count - stats.missing_count
         if is_repeated:
@@ -110,21 +123,33 @@ def reason_column(
             warnings.append(Warning("non_unique_identifier", "medium", "Identifier-like column is not unique", f"{name} has {stats.distinct_count} distinct values across rows and may identify repeated entities.", semantic.evidence, "Row counts measure record occurrences rather than unique entities; when identifiers repeat across rows, counting rows overcounts entities.", "Use COUNT DISTINCT when counting unique entities, as row counts and entity counts represent different measurements."))
     elif semantic.role == "measure":
         words = column_name_words(name)
+        subject = words[:words.index("by")] if "by" in words else words
+        tokens = set(subject)
         pairs = tuple(zip(words, words[1:], strict=False))
         power_factor_hint = ("power", "factor") in pairs
         axis_words = words[:-1] if words and words[-1] in _COORDINATE_UNIT_TOKENS else words
         coordinate_axis_hint = bool(axis_words) and axis_words[-1] in _COORDINATE_AXIS_TOKENS
         temperature_hint = _is_temperature_reading(words)
+        source_additive = isinstance(declared_additivity, str) and declared_additivity == "additive"
+        price_hint = "price" in tokens and not source_additive
+        margin_hint = "margin" in tokens and "amount" not in tokens
+        snapshot_subject = not tokens.isdisjoint(_SNAPSHOT_TOKENS)
+        snapshot_hint = snapshot_subject and tokens.isdisjoint(_SNAPSHOT_CHANGE_TOKENS)
+        cumulative_hint = has_running_total_name(subject)
         has_domain_guidance = True
         if summary_guidance:
+            additivity = "non_additive"
             recommendations.extend(summary_guidance)
         elif (
             power_factor_hint
+            or price_hint
+            or margin_hint
             or words == ["mean"]
             or "%" in name
-            or not _NON_ADDITIVE_TOKENS.isdisjoint(words)
+            or not _NON_ADDITIVE_TOKENS.isdisjoint(subject)
             or not _NON_ADDITIVE_TOKEN_PAIRS.isdisjoint(pairs)
         ):
+            additivity = "non_additive"
             evidence = (*semantic.evidence, Evidence("name_non_additive_hint", "The name suggests a rate, ratio, or other derived measure"))
             mean_rationale = (
                 "Check weighting and denominators before combining derived values. "
@@ -136,21 +161,30 @@ def reason_column(
                     "A simple mean describes the observed interval power factors. "
                     "Use an appropriate power basis to compute a combined power factor."
                 )
-            recommendations.append(Recommendation("SUM", "not_applicable", "Summing rates, ratios, or pre-aggregated measures across observations generally does not produce a meaningful total.", evidence))
+            recommendations.append(Recommendation("SUM", "not_applicable", "Summing rates, ratios, prices, or pre-aggregated measures across observations generally does not produce a meaningful total.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", mean_rationale, evidence))
         elif coordinate_axis_hint:
+            additivity = "non_additive"
             evidence = (*semantic.evidence, Evidence("name_coordinate_hint", "The name refers to a geographic coordinate axis"))
             recommendations.append(Recommendation("SUM", "not_applicable", "Coordinate axes are positions rather than additive quantities, so a summed latitude or longitude has no spatial meaning.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", "A component-wise mean is only a rough centroid for compact areas and is unreliable across the antimeridian; compute centroids with proper geospatial methods when one is needed.", evidence))
+        elif semantic.semantic_type in {"latitude", "longitude", "identifier", "summary_statistic"}:
+            additivity = "non_additive"
+            evidence = (*semantic.evidence, *semantic.semantic_type_evidence)
+            recommendations.append(Recommendation("SUM", "not_applicable", "The inferred numeric meaning does not support SUM.", evidence))
+            recommendations.append(Recommendation("MEAN", "caution", "Confirm the meaning and required weighting before averaging.", evidence))
         elif temperature_hint:
+            additivity = "non_additive"
             evidence = (*semantic.evidence, Evidence("name_temperature_hint", "The name refers to a temperature reading"))
             recommendations.append(Recommendation("SUM", "not_applicable", "Temperature readings are intensive measurements, so adding them does not produce a meaningful temperature.", evidence))
             recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for a typical reading. Check the sampling intervals before treating it as an average over time.", evidence))
-        elif words and words[-1] in {"balance", "balances"}:
-            evidence = (*semantic.evidence, Evidence("name_balance_snapshot_hint", "The name suggests a balance snapshot rather than an additive flow"))
-            recommendations.append(Recommendation("SUM", "caution", "Balance snapshots should not be summed across time. Summing across entities can be valid at a common as-of time after checking the entity grain.", evidence))
-            recommendations.append(Recommendation("MEAN", "caution", "For an average balance over time, check snapshot intervals and use time weighting when intervals are unequal.", evidence))
+        elif snapshot_hint:
+            additivity = "semi_additive"
+            evidence = (*semantic.evidence, Evidence("name_balance_snapshot_hint", "The name suggests a snapshot rather than an additive flow"))
+            recommendations.append(Recommendation("SUM", "caution", "Snapshots should not be summed across time. Summing across entities can be valid at a common as-of time after checking the entity grain.", evidence))
+            recommendations.append(Recommendation("MEAN", "caution", "For an average snapshot value over time, check snapshot intervals and use time weighting when intervals are unequal.", evidence))
         elif running_total_grain is not None and not has_additivity_restriction(declared_additivity):
+            additivity = "non_additive"
             time, entity = running_total_grain
             details = {"time_column": time}
             entity_scope = f" within each {entity}" if entity is not None else ""
@@ -173,12 +207,48 @@ def reason_column(
             ))
         else:
             has_domain_guidance = False
-            recommendations.append(Recommendation("SUM", "recommended", "SUM is a reasonable starting point for additive quantities to measure total volume across observations.", semantic.evidence))
-            recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", semantic.evidence))
+            event_count_hint = (
+                semantic.semantic_type == "count"
+                and not _EVENT_COUNT_TOKENS.isdisjoint(tokens)
+                and {"distinct", "unique"}.isdisjoint(tokens)
+            )
+            flow_hint = (
+                not _FLOW_TOKENS.isdisjoint(tokens)
+                or not _QUANTITY_FLOW_TOKENS.isdisjoint(tokens)
+                or ("volume" in tokens and not tokens.isdisjoint({"traffic", "trade", "production", "shipment"}))
+                or (snapshot_subject and not tokens.isdisjoint(_SNAPSHOT_CHANGE_TOKENS))
+                or event_count_hint
+            )
+            if (source_additive or flow_hint) and not cumulative_hint:
+                additivity = "additive"
+                evidence = (*semantic.evidence, Evidence(
+                    "source_additive_flow" if source_additive else "additive_flow_hint",
+                    "The source declares additive observations." if source_additive
+                    else "The measure's meaning suggests a flow or count per observation.",
+                ))
+                recommendations.append(Recommendation("SUM", "recommended", "SUM is a starting point for totaling disjoint observations with comparable units.", evidence))
+                recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", evidence))
+            else:
+                additivity = "uncertain"
+                rationale = (
+                    "The name suggests cumulative values, but the time order and measure grain do not establish how to combine them."
+                    if cumulative_hint
+                    else "Confirm additivity across the intended dimensions and observation grain before summing."
+                )
+                evidence = (*semantic.evidence, Evidence("uncertain_measure_additivity", rationale))
+                recommendations.append(Recommendation("SUM", "caution", rationale, evidence))
+                recommendations.append(Recommendation("MEAN", "caution", "Confirm what each observation represents and whether weighting is needed before averaging.", evidence))
         if not summary_guidance:
             recommendations = _restrict_additivity(
                 recommendations, declared_additivity, preserve_rationale=has_domain_guidance,
             )
+            if has_additivity_restriction(declared_additivity) and additivity != "non_additive":
+                if declared_additivity in {"non_additive", "cumulative"}:
+                    additivity = "non_additive"
+                elif declared_additivity == "snapshot" or additivity == "semi_additive":
+                    additivity = "semi_additive"
+                else:
+                    additivity = "uncertain"
             recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
             recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
             recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
@@ -227,7 +297,7 @@ def reason_column(
         observed = row_count - stats.missing_count
         ratio = stats.distinct_count / observed if observed else 0.0
         warnings.append(Warning("high_cardinality_text", "low", "High-cardinality text", f"{name} has {stats.distinct_count} distinct text values across {observed} non-missing rows.", (Evidence("distinct_count", f"{stats.distinct_count} distinct values ({ratio:.1%} of non-missing rows)", {"distinct_count": stats.distinct_count, "non_missing_count": observed, "uniqueness_ratio": ratio}),), "Grouping or aggregating by this column may produce many small groups.", "Use it as a label or free text rather than as a grouping dimension, or bucket it before grouping."))
-    return tuple(recommendations), tuple(warnings)
+    return tuple(recommendations), tuple(warnings), additivity
 
 
 def qualify_repeated_measure_aggregations(

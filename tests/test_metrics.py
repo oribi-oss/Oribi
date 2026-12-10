@@ -164,6 +164,7 @@ def test_price_plus_freight_items_keep_component_specific_per_order_metrics():
             "freight_value": _OLIST_FREIGHT,
         }
     )
+    frame.attrs["oribi_measure_additivity"] = {"price": "additive"}  # Extended line amounts.
     context = inspect(frame)
 
     _assert_no_generic_order_value(context)
@@ -789,6 +790,7 @@ def test_repeated_integer_order_totals_and_coarser_customer_grain_measures():
             "customer_ltv": [100.0, 100.0, 100.0, 100.0, 200.0, 200.0, 200.0, 200.0],
         }
     )
+    frame.attrs["oribi_measure_additivity"] = {"customer_ltv": "additive"}
     context = inspect(frame)
 
     aov = _metric(context, "average_order_value")
@@ -948,6 +950,7 @@ def test_sql_keywords_used_as_metric_columns_are_quoted():
             "select": [11.5, 25.5, 40.5, 51.5],
         }
     )
+    df.attrs["oribi_measure_additivity"] = {"select": "additive"}
     metric = next(m for m in inspect(df).metrics if m.name == "total_select")
     assert metric.sql == 'SUM("select")'
     assert _eval_sql(df, metric.sql) == pytest.approx(129.0)
@@ -961,6 +964,7 @@ def test_sql_keywords_case_insensitive_quoting():
                 col_name: [10.0, 20.0, 30.0, 40.0],
             }
         )
+        df.attrs["oribi_measure_additivity"] = {col_name: "additive"}
         ctx = inspect(df)
         metric = next(m for m in ctx.metrics if m.columns == (col_name,))
         assert metric.sql == f'SUM("{col_name}")'
@@ -1159,6 +1163,7 @@ def test_compact_context_preserves_escaped_double_quote_in_metric_identifier():
             'col"quote': [1.0, 2.0, 3.0],
         }
     )
+    df.attrs["oribi_measure_additivity"] = {'col"quote': "additive"}
     context = inspect(df)
     metric = next(m for m in context.metrics if m.columns == ('col"quote',))
     assert metric.sql == 'SUM("col""quote")'

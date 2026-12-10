@@ -54,7 +54,9 @@ def test_rate_abbreviations_are_non_additive_only_as_whole_tokens():
     by_operation = {r.operation: r.disposition for r in column.recommendations}
     assert by_operation["SUM"] == "not_applicable"
 
-    column = inspect(pd.DataFrame({"contract": [0.02, 0.03, 0.01, 0.04]})).columns[0]
+    frame = pd.DataFrame({"contract": [0.02, 0.03, 0.01, 0.04]})
+    frame.attrs["oribi_measure_additivity"] = {"contract": "additive"}
+    column = inspect(frame).columns[0]
     by_operation = {r.operation: r.disposition for r in column.recommendations}
     assert by_operation["SUM"] == "recommended"
 
@@ -79,7 +81,9 @@ def test_rate_abbreviations_omit_derived_totals():
 
 
 def test_rate_abbreviation_embedded_in_word_stays_additive():
-    column = inspect(pd.DataFrame({"production_ctrvalue": [0.02, 0.03, 0.01, 0.04]})).columns[0]
+    frame = pd.DataFrame({"production_ctrvalue": [0.02, 0.03, 0.01, 0.04]})
+    frame.attrs["oribi_measure_additivity"] = {"production_ctrvalue": "additive"}
+    column = inspect(frame).columns[0]
     by_operation = {r.operation: r.disposition for r in column.recommendations}
     assert by_operation["SUM"] == "recommended"
     assert by_operation["MEAN"] == "recommended"
@@ -292,11 +296,13 @@ def test_non_additive_measures_render_their_restrictions(name):
     ["Lagging_Current_Power_Factor", "Leading Current Power Factor", "leadingCurrentPowerFactor"],
 )
 def test_power_factors_keep_descriptive_mean_without_totals(name):
-    context = inspect(pd.DataFrame({
+    frame = pd.DataFrame({
         name: [71.5, 84.3, 99.6, 93.2],
         "Usage_kWh": [12.5, 17.3, 18.2, 21.4],
         "Reactive_Energy_kVarh": [5.1, 4.8, 1.6, 3.5],
-    }))
+    })
+    frame.attrs["oribi_measure_additivity"] = {"Usage_kWh": "additive", "Reactive_Energy_kVarh": "additive"}
+    context = inspect(frame)
     column = context.get_column(name)
     assert column.semantic.role == "measure"
     ops = {rec.operation: rec for rec in column.recommendations}
@@ -337,7 +343,10 @@ def test_per_unit_measures_get_non_additive_guidance(name):
     ],
 )
 def test_nonmatching_unit_columns_stay_additive(name, values):
-    context = inspect(pd.DataFrame({name: values}))
+    frame = pd.DataFrame({name: values})
+    if name == "price_unit":
+        frame.attrs["oribi_measure_additivity"] = {name: "additive"}
+    context = inspect(frame)
     ops = {rec.operation: rec.disposition for rec in context.get_column(name).recommendations}
     assert ops["SUM"] == "recommended"
     assert ops["MEAN"] == "recommended"
@@ -409,6 +418,7 @@ def test_coordinate_guidance_agrees_across_exports():
         "longitude": [-25.4688, -102.9478, 143.3492, 85.799],
         "magnitude": [4.5, 5.2, 6.1, 3.9],
     })
+    frame.attrs["oribi_measure_additivity"] = {"magnitude": "additive"}
     context = inspect(frame)
     for name in ("latitude", "longitude"):
         column = context.get_column(name)
@@ -450,11 +460,13 @@ def test_degree_labelled_coordinate_pair_preserves_additive_measures():
 
 
 def test_only_degree_suffixes_after_coordinate_names_qualify():
-    context = inspect(pd.DataFrame({
+    frame = pd.DataFrame({
         "longitude_degree": [-122.25, -118.5, -125.75, -119.5],
         "rotation_degrees": [-45.25, 10.5, 9.75, 23.5],
         "longitude_cost_degrees": [-20.25, 40.5, 9.75, 13.5],
-    }))
+    })
+    frame.attrs["oribi_measure_additivity"] = {"rotation_degrees": "additive"}
+    context = inspect(frame)
     axis = context.get_column("longitude_degree")
     assert next(rec.disposition for rec in axis.recommendations if rec.operation == "SUM") == "not_applicable"
     for name in ("rotation_degrees", "longitude_cost_degrees"):
@@ -516,7 +528,10 @@ def test_average_temperature_keeps_derived_measure_guidance_without_negative_cau
     ["temperature_surcharge", "temperature_control_cost", "temp_sales", "template_cost", "c", "amount_c"],
 )
 def test_temperature_like_names_do_not_trigger_temperature_guidance(name):
-    column = inspect(pd.DataFrame({name: [1.5, -2.5, 3.5, 4.5]})).columns[0]
+    frame = pd.DataFrame({name: [1.5, -2.5, 3.5, 4.5]})
+    if name == "c":
+        frame.attrs["oribi_measure_additivity"] = {name: "additive"}
+    column = inspect(frame).columns[0]
     by_operation = {rec.operation: rec.disposition for rec in column.recommendations}
     assert by_operation["SUM"] == "recommended"
     assert by_operation["MEAN"] == "recommended"
@@ -525,7 +540,10 @@ def test_temperature_like_names_do_not_trigger_temperature_guidance(name):
 
 @pytest.mark.parametrize("name", ["platelet_count", "late_fee", "translate_x"])
 def test_coordinate_substrings_do_not_trigger_coordinate_guidance(name):
-    column = inspect(pd.DataFrame({name: [1.5, 2.5, 3.5, 4.5]})).columns[0]
+    frame = pd.DataFrame({name: [1.5, 2.5, 3.5, 4.5]})
+    if name != "late_fee":
+        frame.attrs["oribi_measure_additivity"] = {name: "additive"}
+    column = inspect(frame).columns[0]
     by_operation = {r.operation: r.disposition for r in column.recommendations}
     assert by_operation["SUM"] == "recommended"
     assert by_operation["MEAN"] == "recommended"
