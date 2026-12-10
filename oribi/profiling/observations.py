@@ -103,7 +103,7 @@ class AnalysisSession:
             distinct = len(counts)
         date_evidence = None
         is_decimal = False
-        is_float = False
+        is_float = pd.api.types.is_float_dtype(series.dtype)
         is_arrow_integer = False
         if isinstance(series.dtype, pd.ArrowDtype):
             # Older pandas predicates miss numeric Arrow extension dtypes.

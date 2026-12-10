@@ -715,6 +715,8 @@ def test_id_like_temporal_and_integer_controls_keep_expected_roles():
     [
         pytest.param([1.25, 2.5, 3.75], id="complete"),
         pytest.param([1.25, None, 3.75], id="with-missing"),
+        pytest.param([1.0, None, 2.0, 3.0], id="whole-valued-with-missing"),
+        pytest.param([1, None, 2.5, 3], id="mixed-integers-and-floats"),
     ],
 )
 def test_object_floats_match_float64_measure_semantics(values):
@@ -729,6 +731,8 @@ def test_object_floats_match_float64_measure_semantics(values):
     assert float_col.dtype == "float64"
     assert object_col.logical_type == float_col.logical_type == "numeric"
     assert object_col.semantic.role == float_col.semantic.role == "measure"
+    assert object_col.semantic == float_col.semantic
+    assert object_col.statistics.missing_count == float_col.statistics.missing_count == values.count(None)
     assert object_ctx.grain.columns == float_ctx.grain.columns == ()
     assert [m.name for m in object_ctx.metrics] == [m.name for m in float_ctx.metrics] == ["total_reading"]
 
