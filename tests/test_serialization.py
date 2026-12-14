@@ -1124,6 +1124,25 @@ def test_numpy_timedelta_samples_outside_nanosecond_range(value, expected):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
+        (np.timedelta64(1, "Y"), "P1Y"),
+        (np.timedelta64(-2, "M"), "-P2M"),
+        (np.timedelta64(3, "2M"), "P6M"),
+        (np.timedelta64(0, "M"), "P0M"),
+    ],
+    ids=["years", "negative-months", "compound-months", "zero-months"],
+)
+def test_numpy_timedelta_samples_keep_calendar_units(value, expected):
+    context = inspect(pd.DataFrame({"samples": [[value]]}))
+
+    exported = context.to_dict(include_values=True)
+    assert exported["columns"][0]["statistics"]["top_values"] == [[[expected], 1]]
+    assert json.loads(context.to_json(include_values=True)) == exported
+    assert context.to_dict()["columns"][0]["statistics"]["top_values"] == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
         (np.timedelta64(1, "ps"), "PT0.000000000001S"),
         (np.timedelta64(-1001, "fs"), "-PT0.000000000001001S"),
         (np.timedelta64(3, "as"), "PT0.000000000000000003S"),

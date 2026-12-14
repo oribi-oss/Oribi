@@ -39,11 +39,15 @@ def _circular_reference_error(path: str) -> _CircularReferenceError:
 
 
 def _timedelta_iso8601(value: np.timedelta64) -> str | None:
-    """Format a NumPy duration while preserving fixed-unit precision."""
+    """Format a NumPy duration while preserving calendar units and precision."""
     if np.isnat(value):
         return None
     unit, step = np.datetime_data(value.dtype)
     ticks = int(value.astype("int64")) * step
+    if unit in ("Y", "M"):
+        # Calendar durations need a reference date to convert to elapsed seconds.
+        sign = "-" if ticks < 0 else ""
+        return f"{sign}P{abs(ticks)}{unit}"
     decimal_places = 9
     if unit in _NANOSECONDS_PER_UNIT:
         # Scaling native ticks as Python integers keeps long durations exact.
