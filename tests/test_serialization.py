@@ -536,6 +536,14 @@ def _without_metric_sql(markdown: str) -> str:
     return "\n".join(kept)
 
 
+def test_markdown_preserves_literal_character_references_in_column_names():
+    context = inspect(pd.DataFrame({"R&amp;D": [1, 2, 3], "Line&#10;items": [4, 5, 6]}))
+
+    report = context.to_markdown()
+    assert r"### R\&amp;D" in report
+    assert r"### Line\&#10;items" in report
+
+
 def test_markdown_renders_column_names_as_literal_text():
     import pandas as pd
 

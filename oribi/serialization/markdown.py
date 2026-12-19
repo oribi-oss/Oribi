@@ -8,7 +8,7 @@ from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
 from .semantic_type import describe_semantic_type
 
-_MARKDOWN_SPECIALS = re.compile(r"[\\`*\[\]<>~|]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])")
+_MARKDOWN_SPECIALS = re.compile(r"[\\`*\[\]<>~|&]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])")
 _LINE_BREAKS = re.compile(r"\s*[\r\n]+\s*")
 
 
