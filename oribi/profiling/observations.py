@@ -166,7 +166,7 @@ class AnalysisSession:
                 logical = "unknown"
             else:
                 first_type = type(values.iloc[0])
-                logical = "text" if all(type(value) is first_type for value in values) else "unknown"
+                logical = "text" if issubclass(first_type, str) and all(type(value) is first_type for value in values) else "unknown"
             if logical in {"text", "unknown"}:
                 date_evidence = date_like_evidence(values, kind, distinct)
         else:

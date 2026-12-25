@@ -1060,19 +1060,29 @@ def _infer_measure_per_entity(
                         *(extra_caveats if id_col.statistics.missing_count > 0 else ()),
                     )
                 else:
+                    null_id_filter = f" AND {id_sql} IS NOT NULL" if id_col.statistics.missing_count > 0 else ""
                     sql = (
                         f"WITH {alias} AS (SELECT {det_sql}, MAX({m_sql}) AS measure_value "
-                        f"FROM dataset WHERE {det_sql} IS NOT NULL GROUP BY {det_sql}) "
+                        f"FROM dataset WHERE {det_sql} IS NOT NULL{null_id_filter} GROUP BY {det_sql}) "
                         f"SELECT (SELECT {sum_expr} FROM {alias}) / "
                         f"NULLIF((SELECT COUNT(DISTINCT {id_sql}) FROM dataset), 0)"
                     )
                     rationale = (
                         f"Deduplicates {m_col.name} at {det_col.name} grain before dividing "
-                        f"by distinct {id_col.name} entities."
+                        f"by distinct {id_col.name} entities"
+                        + (f", excluding groups where {id_col.name} is NULL." if id_col.statistics.missing_count > 0 else ".")
                     )
+                    missing_id_caveats = (
+                        (
+                            f"Rows missing {id_col.name} are excluded from the {m_col.name} "
+                            f"numerator to avoid inflating the per-{stem} average "
+                            f"(even when the missing rate is below any general warning threshold)."
+                        ),
+                    ) if id_col.statistics.missing_count > 0 else ()
                     caveats = _merge_caveats(
                         base_caveats,
                         _dedup_caveat(m_col, det_col, grain_mismatch_with=id_col.name),
+                        *missing_id_caveats,
                     )
                 evidence.append(_dedup_evidence(m_col, det_col, row_count))
             else:

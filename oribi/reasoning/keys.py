@@ -48,6 +48,7 @@ def detect_candidate_keys(
         if (
             (exact_distinct is None or exact_distinct.get(name, True))
             and roles.get(name) in _SINGLE_KEY_ROLES
+            and not (row_count == 1 and roles.get(name) == "unknown")
             and rate >= _MIN_SINGLE_UNIQUENESS
             and column_stats.missing_rate <= _MAX_SINGLE_MISSING_RATE
         ):
