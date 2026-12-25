@@ -1200,6 +1200,181 @@ def test_numpy_timedelta_samples_keep_subnanosecond_precision(value, expected):
     assert context.to_dict()["columns"][0]["statistics"]["top_values"] == []
 
 
+def test_structured_samples_preserve_temporal_array_scalars():
+    frame = pd.DataFrame({
+        "ts": [[np.array([np.datetime64("2025-01-02T03:04:05.123456789", "ns")])]],
+        "nat": [[np.array([np.datetime64("NaT", "ns")])]],
+        "dur": [[np.array([np.timedelta64(1251, "ns")])]],
+        "dur_nat": [[np.array([np.timedelta64("NaT", "ns")])]],
+    })
+    context = inspect(frame)
+
+    expected_by_column = {
+        "ts": [["2025-01-02T03:04:05.123456789"]],
+        "nat": [[None]],
+        "dur": [["PT0.000001251S"]],
+        "dur_nat": [[None]],
+    }
+    exported = context.to_dict(include_values=True)
+    by_name = {column["name"]: column for column in exported["columns"]}
+    for name, expected in expected_by_column.items():
+        assert by_name[name]["statistics"]["top_values"] == [[expected, 1]]
+        if by_name[name]["categories"] is not None:
+            assert by_name[name]["categories"]["values"] == [[expected, 1]]
+    assert _strict_json_loads(context.to_json(include_values=True)) == exported
+
+    default_dict = context.to_dict()
+    for column in default_dict["columns"]:
+        assert column["statistics"]["top_values"] == []
+        if column["categories"] is not None:
+            assert column["categories"]["values"] == []
+    assert _strict_json_loads(context.to_json()) == default_dict
+    assert "2025-01-02T03:04:05.123456789" not in context.to_markdown()
+    assert "2025-01-02T03:04:05.123456789" not in context.to_context()
+    assert context.to_markdown(include_values=True)
+    assert context.to_context(include_values=True)
+    assert context.summary()
+
+
+def _temporal_array_string_case(array, case_id):
+    # Match NumPy's own formatting, including spacing and empty dimensions.
+    return pytest.param([array], [str(array)], id=case_id)
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        pytest.param(
+            [np.array(np.datetime64("2025-01-02T03:04:05.123456789", "ns"))],
+            ["2025-01-02T03:04:05.123456789"],
+            id="0d-datetime-ns",
+        ),
+        pytest.param(
+            [np.array(np.datetime64("2025-01-02T03:04:05", "us"))],
+            ["2025-01-02T03:04:05"],
+            id="0d-datetime-us",
+        ),
+        pytest.param(
+            [np.array(np.datetime64("NaT", "ns"))],
+            [None],
+            id="0d-datetime-nat",
+        ),
+        pytest.param(
+            [np.array(np.datetime64("NaT", "us"))],
+            [None],
+            id="0d-datetime-nat-us",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64(1251, "ns"))],
+            ["PT0.000001251S"],
+            id="0d-timedelta-ns",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64(1251, "us"))],
+            ["PT0.001251S"],
+            id="0d-timedelta-us",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64("NaT", "ns"))],
+            [None],
+            id="0d-timedelta-nat",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64("NaT", "ps"))],
+            [None],
+            id="0d-timedelta-nat-ps",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64(1, "ps"))],
+            ["PT0.000000000001S"],
+            id="0d-timedelta-ps",
+        ),
+        pytest.param(
+            [np.array(np.timedelta64(1_000_000, "D"))],
+            ["PT86400000000S"],
+            id="0d-timedelta-days",
+        ),
+        pytest.param(
+            np.array([np.datetime64("2025-01-02T03:04:05.123456789", "ns")]),
+            ["2025-01-02T03:04:05.123456789"],
+            id="direct-1d-size1-datetime-ns",
+        ),
+        pytest.param(
+            np.array([np.timedelta64(1251, "ns")]),
+            ["PT0.000001251S"],
+            id="direct-1d-size1-timedelta-ns",
+        ),
+        _temporal_array_string_case(
+            np.array(["2025-01-02T03:04:05.123456789", "NaT"], dtype="datetime64[ns]"),
+            "1d-multi-datetime",
+        ),
+        _temporal_array_string_case(
+            np.array([], dtype="datetime64[ns]"),
+            "1d-empty-datetime",
+        ),
+        pytest.param(
+            [np.array([[np.datetime64("2025-01-02T03:04:05.123456789", "ns")]])],
+            [[["2025-01-02T03:04:05.123456789"]]],
+            id="2d-size1-datetime-ns",
+        ),
+        _temporal_array_string_case(
+            np.array([[np.timedelta64(1251, "ns"), np.timedelta64("NaT", "ns")]]),
+            "2d-multi-timedelta-ns",
+        ),
+        _temporal_array_string_case(
+            np.empty((2, 0), dtype="timedelta64[ns]"),
+            "2d-empty-timedelta",
+        ),
+        pytest.param(
+            [np.array([[[np.datetime64("2025-01-02T03:04:05.123456789", "ns")]]])],
+            ["2025-01-02T03:04:05.123456789"],
+            id="3d-size1-datetime-ns",
+        ),
+        pytest.param(
+            [np.array([[[np.timedelta64("NaT", "ns")]]])],
+            [None],
+            id="3d-size1-timedelta-nat",
+        ),
+    ],
+)
+def test_structured_samples_preserve_temporal_array_shapes_and_precision(sample, expected):
+    context = inspect(pd.DataFrame({"payload": [sample]}))
+
+    exported = context.to_dict(include_values=True)
+    assert exported["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
+    assert _strict_json_loads(context.to_json(include_values=True)) == exported
+    assert context.to_dict()["columns"][0]["statistics"]["top_values"] == []
+    assert _strict_json_loads(context.to_json()) == context.to_dict()
+
+
+def test_normalize_keeps_other_array_types_unchanged():
+    three_d_multi = np.array([[[1, 2]]])
+    three_d_temporal_multi = np.array(
+        [[[np.datetime64("2025-01-02", "D"), np.datetime64("2025-01-03", "D")]]]
+    )
+    str_multi = np.array(["a", "b"])
+    obj_multi = np.array([{"a": 1}, {"b": 2}], dtype=object)
+
+    assert _normalize(np.array(7)) == 7
+    assert _normalize(np.array([42])) == [42]
+    assert _normalize(np.array([42, 43])) == [42, 43]
+    assert _normalize(np.array([[7]])) == [[7]]
+    assert _normalize(np.array([[[42]]])) == 42
+    assert _normalize(three_d_multi) == str(three_d_multi)
+    assert _normalize(three_d_temporal_multi) == str(three_d_temporal_multi)
+    assert _normalize(np.array(["a"])) == "a"
+    assert _normalize(str_multi) == str(str_multi)
+    assert _normalize(np.array([b"a"])) == str(b"a")
+    assert _normalize(np.array([{"a": 1}], dtype=object)) == {"a": 1}
+    assert _normalize(obj_multi) == str(obj_multi)
+    assert (
+        _normalize(
+            np.array([np.datetime64("2025-01-02T03:04:05.123456789", "ns")], dtype=object)
+        )
+        == "2025-01-02T03:04:05.123456789"
+    )
+
+
 def test_truncated_context_preserves_warnings_for_wide_schema():
     df = pd.DataFrame({f"feature_{i:02d}": [1, 1, 1, 1] for i in range(20)})
     df["revenue"] = [10.0, None, None, None]

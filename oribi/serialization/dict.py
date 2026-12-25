@@ -151,6 +151,19 @@ def _normalize(
             value.tolist(), include_values, evidence_details=evidence_details,
             _active=_active, _path=_path,
         )
+    if isinstance(value, np.ndarray) and value.dtype.kind in "Mm" and value.size == 1:
+        # .item() can return integer ticks. Indexing preserves the scalar's time unit.
+        scalar = value.flat[0]
+        if isinstance(scalar, (np.datetime64, np.timedelta64)):
+            normalized = _normalize(
+                scalar, include_values, evidence_details=evidence_details,
+                _active=_active, _path=_path,
+            )
+            if value.ndim == 1:
+                return [normalized]
+            if value.ndim == 2:
+                return [[normalized]]
+            return normalized
     if hasattr(value, "item"):
         try:
             unwrapped = value.item()
@@ -186,6 +199,12 @@ def to_dict(context: Any, *, include_values: bool = False) -> dict[str, Any]:
     Default exports omit string details for ``Evidence`` and its subclasses.
     Pandas missing scalars, non-finite floats, and extended floating-point
     scalars outside IEEE 754 float64 / JSON number range normalize to ``None``.
+
+    Single-element NumPy ``datetime64`` and ``timedelta64`` arrays use the same
+    ISO 8601 formatting and precision as scalars, with ``NaT`` exported as
+    ``None``. Vectors and matrices retain their list nesting. Zero-dimensional
+    arrays and arrays with three or more dimensions export the value directly.
+    Empty and multi-element temporal arrays keep NumPy's string representation.
     """
     result = _normalize(context, include_values)
     if not include_values:
