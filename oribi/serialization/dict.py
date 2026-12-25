@@ -64,6 +64,18 @@ def _timedelta_iso8601(value: np.timedelta64) -> str | None:
     return f"{sign}PT{seconds}{fraction_text}S"
 
 
+def _text_detail(value: Any) -> bool:
+    """Check an already normalized detail without changing sequence positions.
+
+    Drop a whole sequence if it contains text, even inside another sequence.
+    Dictionaries have their own field boundaries and were redacted recursively,
+    so a numeric record can survive inside a list of records.
+    """
+    if isinstance(value, list):
+        return any(_text_detail(item) for item in value)
+    return isinstance(value, str)
+
+
 def _normalize(
     value: Any,
     include_values: bool = False,
@@ -92,11 +104,16 @@ def _normalize(
                 ):
                     result[field.name] = []
                 else:
-                    result[field.name] = _normalize(
+                    normalized = _normalize(
                         getattr(value, field.name), include_values,
-                        evidence_details=(field.name == "details" and isinstance(value, Evidence)),
+                        evidence_details=evidence_details or (
+                            field.name == "details" and isinstance(value, Evidence)
+                        ),
                         _active=_active, _path=f"{_path}.{field.name}" if _path else field.name,
                     )
+                    if evidence_details and not include_values and _text_detail(normalized):
+                        continue
+                    result[field.name] = normalized
             return result
         finally:
             _active.discard(id(value))
@@ -114,10 +131,15 @@ def _normalize(
                 normalized_key = str(key)
                 if include_values and normalized_key in result:
                     raise ValueError(f"Cannot export duplicate stringified mapping key at '{_path}'.")
-                result[normalized_key] = _normalize(
+                normalized = _normalize(
                     item, include_values, evidence_details=evidence_details,
                     _active=_active, _path=f"{_path}[{index}]",
                 )
+                # Scalars such as NumPy timestamps can become text only after
+                # conversion. Check the projected value as well as the input.
+                if evidence_details and not include_values and _text_detail(normalized):
+                    continue
+                result[normalized_key] = normalized
             return result
         finally:
             _active.discard(id(value))
