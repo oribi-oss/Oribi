@@ -22,9 +22,11 @@ from .observations import ColumnObservation
 
 
 def _snapshot_top_value(value: Any, copies: dict[int, Any]) -> Any:
-    """Detach built-in containers and numeric arrays without copying arbitrary objects."""
+    """Detach containers and array buffers without copying arbitrary Python objects."""
     kind = type(value)
-    if kind is np.ndarray and value.dtype.kind in "biufc":
+    if (kind is np.ndarray and value.dtype.kind in "biufcMm") or kind is np.ma.MaskedArray:
+        # MaskedArray.copy() detaches both data and mask. Keeping the original
+        # mask would let a later edit reveal a value in an existing report.
         identity = id(value)
         if identity not in copies:
             copies[identity] = value.copy()

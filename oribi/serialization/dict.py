@@ -145,6 +145,19 @@ def _normalize(
         return None if np.isnat(value) else str(np.datetime_as_string(value, unit="auto"))
     if isinstance(value, np.timedelta64):
         return _timedelta_iso8601(value)
+    if (
+        isinstance(value, np.ma.MaskedArray)
+        and value.size == 1
+        and value.dtype.fields is None
+        and np.ma.is_masked(value)
+    ):
+        # MaskedArray.item() reads the backing buffer even for a masked entry.
+        # Check the mask before any conversion, including for np.ma.masked.
+        if value.ndim == 1:
+            return [None]
+        if value.ndim == 2:
+            return [[None]]
+        return None
     if isinstance(value, np.ndarray) and value.ndim in (1, 2) and value.dtype.kind in "biufc":
         # Preserve vector/matrix shape before .item() can unwrap a one-element array.
         return _normalize(
