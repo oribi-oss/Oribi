@@ -4,8 +4,9 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from numbers import Integral
-from typing import cast
+from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 
 from .exceptions import InvalidInputError
@@ -77,6 +78,212 @@ class ProfileOptions:
                 raise ValueError(f"{name} must be at least {minimum}")
 
 
+def _needs_index_label_key(value: Any) -> bool:
+    """Detect labels whose equality can produce an array instead of a boolean."""
+    if pd.api.types.is_scalar(value):
+        return False
+    # Lists and mappings may hide arrays, including inside a reference cycle.
+    if isinstance(value, (np.ndarray, list, Mapping)):
+        return True
+    if isinstance(value, (tuple, set, frozenset)):
+        return any(_needs_index_label_key(item) for item in value)
+    try:
+        # Hashable objects can still implement elementwise equality.
+        return not isinstance(value == value, (bool, np.bool_))
+    except (TypeError, ValueError):
+        return True
+
+
+def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
+    """Build a hashable value key when pandas cannot compare index labels directly."""
+    if value is None:
+        return ("none",)
+    if value is pd.NA:
+        return ("pd_na",)
+    if value is pd.NaT:
+        return ("pd_nat",)
+    if isinstance(value, np.ndarray):
+        if value.dtype.names is not None:
+            if active is None:
+                active = set()
+            identity = id(value)
+            if identity in active:
+                return ("cycle", identity)
+            active.add(identity)
+            try:
+                return (
+                    "ndarray_struct",
+                    value.shape,
+                    value.dtype.names,
+                    tuple(_index_label_key(value[field], active) for field in value.dtype.names),
+                )
+            finally:
+                active.discard(identity)
+        if value.dtype.hasobject:
+            if active is None:
+                active = set()
+            identity = id(value)
+            if identity in active:
+                return ("cycle", identity)
+            active.add(identity)
+            try:
+                return (
+                    "ndarray_object",
+                    value.shape,
+                    tuple(_index_label_key(item, active) for item in value.ravel(order="C")),
+                )
+            finally:
+                active.discard(identity)
+        if value.dtype.kind in "biu":
+            return ("ndarray_num", value.shape, tuple(value.ravel(order="C").tolist()))
+        if value.dtype.kind == "f":
+            flat = value.ravel(order="C").tolist()
+            if bool(np.isnan(value).any()):
+                return ("ndarray_num", value.shape, tuple(("nan",) if np.isnan(item) else item for item in flat))
+            return ("ndarray_num", value.shape, tuple(flat))
+        if value.dtype.kind == "c":
+            flat = value.ravel(order="C").tolist()
+            if bool(np.isnan(value).any()):
+                return (
+                    "ndarray_num",
+                    value.shape,
+                    tuple(
+                        (
+                            "complex_nan",
+                            ("nan",) if np.isnan(item.real) else item.real,
+                            ("nan",) if np.isnan(item.imag) else item.imag,
+                        )
+                        if np.isnan(item)
+                        else item
+                        for item in flat
+                    ),
+                )
+            return ("ndarray_num", value.shape, tuple(flat))
+        if value.dtype.kind in "US":
+            return ("ndarray_str", value.shape, value.dtype.kind, tuple(value.ravel(order="C").tolist()))
+        if value.dtype.kind in "Mm":
+            return (
+                "ndarray_time",
+                value.shape,
+                value.dtype.name,
+                tuple(value.astype("int64").ravel(order="C").tolist()),
+            )
+        return ("ndarray_raw", value.shape, value.dtype.name, value.tobytes(order="C"))
+    if isinstance(value, (np.datetime64, np.timedelta64)) and bool(np.isnat(value)):
+        return ("nat", type(value).__name__, value.dtype.name)
+    if isinstance(value, (float, np.floating)):
+        if bool(np.isnan(value)):
+            return ("nan",)
+        return ("value", value)
+    if isinstance(value, (complex, np.complexfloating)):
+        if bool(np.isnan(value)):
+            return (
+                "complex_nan",
+                ("nan",) if np.isnan(value.real) else value.real,
+                ("nan",) if np.isnan(value.imag) else value.imag,
+            )
+        return ("value", value)
+    if isinstance(
+        value,
+        (list, tuple, Mapping, set, frozenset, pd.Series, pd.DataFrame, pd.Index, pd.api.extensions.ExtensionArray),
+    ):
+        # The text of a pandas object depends on display options and can be truncated.
+        if active is None:
+            active = set()
+        identity = id(value)
+        if identity in active:
+            return ("cycle", identity)
+        active.add(identity)
+        try:
+            if isinstance(value, tuple):
+                return ("tuple", tuple(_index_label_key(item, active) for item in value))
+            if isinstance(value, list):
+                return ("list", tuple(_index_label_key(item, active) for item in value))
+            if isinstance(value, Mapping):
+                return (
+                    "mapping",
+                    frozenset((_index_label_key(k, active), _index_label_key(v, active)) for k, v in value.items()),
+                )
+            if isinstance(value, pd.DataFrame):
+                return (
+                    "dataframe",
+                    _index_label_key(value.index, active),
+                    _index_label_key(value.columns, active),
+                    tuple(_index_label_key(value.iloc[:, i], active) for i in range(value.shape[1])),
+                )
+            if isinstance(value, pd.Series):
+                return (
+                    "series",
+                    str(value.dtype),
+                    _index_label_key(value.name, active),
+                    _index_label_key(value.index, active),
+                    tuple(_index_label_key(item, active) for item in value),
+                )
+            if isinstance(value, pd.Index):
+                return (
+                    "index",
+                    str(value.dtype),
+                    tuple(_index_label_key(name, active) for name in value.names),
+                    tuple(_index_label_key(item, active) for item in value),
+                )
+            if isinstance(value, pd.api.extensions.ExtensionArray):
+                return ("extension_array", str(value.dtype), tuple(_index_label_key(item, active) for item in value))
+            return ("set", frozenset(_index_label_key(item, active) for item in value))
+        finally:
+            active.discard(identity)
+    if not pd.api.types.is_hashable(value) or _needs_index_label_key(value):
+        return ("str", type(value), str(value))
+    return ("value", value)
+
+
+def _single_index_key_counts(series: pd.Series) -> tuple[int, int]:
+    """Count observed labels by value and repeated missing labels as pandas does."""
+    missing = series.isna()
+    observed = series[~missing]
+    try:
+        unique = len({_index_label_key(value) for value in observed})
+    except (TypeError, ValueError):
+        unique = len({(type(value), str(value)) for value in observed})
+    # Object indexes can distinguish missing sentinels such as None and NaN.
+    distinct_missing = len(series[missing].unique())
+    return unique, len(series) - unique - distinct_missing
+
+
+def _fallback_index_counts(index_frame: pd.DataFrame, *, single_level: bool) -> tuple[int, int]:
+    """Count index rows when pandas cannot reliably compare the labels."""
+    row_count = len(index_frame)
+    if single_level:
+        series = index_frame.iloc[:, 0]
+        # Unhashable labels with scalar equality can still be compared directly.
+        try:
+            distinct = series.drop_duplicates()
+        except (TypeError, ValueError):
+            return _single_index_key_counts(series)
+        return int(distinct.notna().sum()), row_count - len(distinct)
+
+    try:
+        unique = int(len(index_frame.drop_duplicates()))
+    except (TypeError, ValueError):
+        columns = [index_frame.iloc[:, i] for i in range(index_frame.shape[1])]
+        null_columns = [column.isna() for column in columns]
+        rows = list(zip(*columns, strict=True))
+        null_rows = list(zip(*null_columns, strict=True))
+        try:
+            unique = len({
+                tuple(
+                    ("missing",) if is_na else _index_label_key(value)
+                    for value, is_na in zip(row, na_row, strict=True)
+                )
+                for row, na_row in zip(rows, null_rows, strict=True)
+            })
+        except (TypeError, ValueError):
+            unique = len({
+                tuple(None if is_na else str(value) for value, is_na in zip(row, na_row, strict=True))
+                for row, na_row in zip(rows, null_rows, strict=True)
+            })
+    return unique, row_count - unique
+
+
 def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     """Measure index labels, comparing unhashable object labels by value."""
     index = df.index
@@ -91,6 +298,15 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     dtypes = tuple(str(index.get_level_values(i).dtype) for i in range(index.nlevels))
     index_frame = index.to_frame(index=False)
     missing = int(index_frame.isna().any(axis=1).sum())
+    # Some pandas engines silently treat ambiguous comparisons as unequal,
+    # including in Series.drop_duplicates(). Choose value keys before counting.
+    if (
+        not isinstance(index, pd.MultiIndex)
+        and pd.api.types.is_object_dtype(index.dtype)
+        and any(_needs_index_label_key(value) for value in index)
+    ):
+        unique, duplicates = _single_index_key_counts(index_frame.iloc[:, 0])
+        return IndexContext(names, dtypes, 1, unique, duplicates, missing, duplicates == 0)
     try:
         if isinstance(index, pd.MultiIndex) and index.nlevels == 1:
             # Code -1 denotes missing; counting observed codes avoids decoding
@@ -100,13 +316,8 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
         else:
             unique = int(index.nunique()) if index.nlevels == 1 else int(len(index.unique()))
     except (TypeError, ValueError):
-        if index.nlevels == 1 and pd.api.types.is_object_dtype(index.dtype):
-            # Series can compare unhashable labels without the Index's hash table.
-            distinct = index_frame.iloc[:, 0].drop_duplicates()
-            unique = int(distinct.notna().sum())
-            duplicates = len(index) - len(distinct)
-            return IndexContext(names, dtypes, 1, unique, duplicates, missing, duplicates == 0)
-        unique = int(len(index.drop_duplicates()))
+        unique, duplicates = _fallback_index_counts(index_frame, single_level=index.nlevels == 1)
+        return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, duplicates == 0)
     # unique_count leaves missing entries out for a single-level index, so
     # len(index) - unique would count each missing entry as a duplicate.
     # index.duplicated() treats repeated missing entries as equal, the same
@@ -114,8 +325,15 @@ def _profile_index(df: pd.DataFrame) -> IndexContext | None:
     try:
         duplicates = int(index.duplicated().sum())
     except (TypeError, ValueError):
-        duplicates = len(index) - unique
-    return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, bool(index.is_unique))
+        if index.nlevels == 1:
+            duplicates = len(index) - (unique + (1 if missing else 0))
+        else:
+            duplicates = len(index) - unique
+    try:
+        is_unique = bool(index.is_unique)
+    except (TypeError, ValueError):
+        is_unique = duplicates == 0
+    return IndexContext(names, dtypes, index.nlevels, unique, duplicates, missing, is_unique)
 
 
 def _running_total_grains(

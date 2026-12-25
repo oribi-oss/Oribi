@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -246,6 +247,353 @@ def test_unhashable_single_index_labels_are_profiled(values, unique, duplicates,
     assert profile.missing_count == missing
     assert profile.is_unique is is_unique
     assert context.to_dict()["profile"]["index"]["unique_count"] == unique
+
+
+def _object_index(values: list[object], *, name: str = "vec") -> pd.Index:
+    """Build a 1D object Index without triggering ragged-array coercion."""
+    array = np.empty(len(values), dtype=object)
+    for position, value in enumerate(values):
+        array[position] = value
+    return pd.Index(array, dtype=object, name=name)
+
+
+def test_ordinary_object_index_counts_match_pandas():
+    index = _object_index(
+        [2**53, 2**53 + 1, "1", 1, True, ("a", 1), ("a", 1), None, np.nan, pd.NA, None],
+        name="record_id",
+    )
+    profile = inspect(pd.DataFrame({"value": range(len(index))}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == index.nunique()
+    assert profile.duplicate_count == int(index.duplicated().sum())
+    assert profile.missing_count == int(index.isna().sum())
+    assert profile.is_unique is bool(index.is_unique)
+
+
+def test_unhashable_labels_with_boolean_equality_keep_distinct_values():
+    class Label:
+        __hash__ = None
+
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Label) and self.value == other.value
+
+        def __str__(self) -> str:
+            return "same display"
+
+    index = _object_index([Label(1), Label(2), Label(1)])
+    profile = inspect(pd.DataFrame({"value": [1, 2, 3]}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 2
+    assert profile.duplicate_count == 1
+    assert profile.is_unique is False
+
+
+def test_array_valued_single_index_reported_fixture():
+    index = pd.Index([np.array([1, 2]), np.array([1, 2])], dtype=object, name="vec")
+    frame = pd.DataFrame({"value": [1, 2]}, index=index)
+    context = inspect(frame)
+    profile = context.profile.index
+
+    assert profile is not None
+    assert profile.names == ("vec",)
+    assert profile.dtypes == ("object",)
+    assert profile.level_count == 1
+    assert profile.unique_count == 1
+    assert profile.duplicate_count == 1
+    assert profile.missing_count == 0
+    assert profile.is_unique is False
+
+    exported = context.to_dict()["profile"]["index"]
+    assert exported["names"] == ["vec"]
+    assert exported["dtypes"] == ["object"]
+    assert exported["unique_count"] == 1
+    assert exported["duplicate_count"] == 1
+    assert exported["missing_count"] == 0
+    assert exported["is_unique"] is False
+    assert json.loads(context.to_json())["profile"]["index"] == exported
+    assert "DataFrame index (vec): 1 unique; 1 duplicates; 0 rows with null index values." in context.to_markdown()
+    assert "Index (vec): 1 unique / 2 rows; 1 duplicates; 0 rows with null index values." in context.to_context()
+    assert "Dataset:" in context.summary()
+
+
+@pytest.mark.parametrize(
+    ("values", "unique", "duplicates", "missing", "is_unique"),
+    [
+        ([np.array([1, 2]), np.array([3, 4])], 2, 0, 0, True),
+        ([np.array([1, 2]), np.array([1, 2, 3])], 2, 0, 0, True),
+        ([np.array([1, 2]), np.array([1, 2]), None], 1, 1, 1, False),
+        ([np.array([1, 2]), np.array([3, 4]), None], 2, 0, 1, True),
+        ([np.array([1, 2]), None, None], 1, 1, 2, False),
+        ([None, np.nan, None, np.array([1, 2]), np.array([1, 2])], 1, 2, 3, False),
+        (
+            [
+                {"a": np.array([1, 2]), "b": 1},
+                {"b": 1, "a": np.array([1, 2])},
+                {"a": np.array([3, 4]), "b": 1},
+                None,
+            ],
+            2,
+            1,
+            1,
+            False,
+        ),
+        ([np.array([1, 2]), np.array([1, 2]), "[1 2]"], 2, 1, 0, False),
+        (
+            [
+                np.zeros(1005),
+                np.concatenate([np.zeros(500), [1.0], np.zeros(504)]),
+            ],
+            2,
+            0,
+            0,
+            True,
+        ),
+        (
+            [
+                np.array([0.0, np.nan]),
+                np.array([-0.0, np.nan]),
+                np.array([1.0, np.nan]),
+            ],
+            2,
+            1,
+            0,
+            False,
+        ),
+        (
+            [
+                np.array([[1, 2], [3, 4]], order="C"),
+                np.array([[1, 2], [3, 4]], order="F"),
+            ],
+            1,
+            1,
+            0,
+            False,
+        ),
+    ],
+    ids=[
+        "distinct-arrays",
+        "different-shapes",
+        "repeated-with-missing",
+        "unique-with-missing",
+        "repeated-missing",
+        "mixed-missing-sentinels",
+        "dict-with-array-key-order",
+        "array-vs-string",
+        "long-arrays",
+        "float-nan-and-signed-zero",
+        "2d-order-invariance",
+    ],
+)
+def test_array_valued_single_index_labels_are_profiled(values, unique, duplicates, missing, is_unique):
+    index = _object_index(values, name="vec")
+    context = inspect(pd.DataFrame({"value": range(len(values))}, index=index))
+    profile = context.profile.index
+
+    assert profile is not None
+    assert profile.names == ("vec",)
+    assert profile.dtypes == ("object",)
+    assert profile.level_count == 1
+    assert profile.unique_count == unique
+    assert profile.duplicate_count == duplicates
+    assert profile.missing_count == missing
+    assert profile.is_unique is is_unique
+    assert context.to_dict()["profile"]["index"]["unique_count"] == unique
+
+
+@pytest.mark.parametrize("wrap", [
+    pd.Series,
+    lambda values: pd.DataFrame({"x": values}),
+    pd.Index,
+    lambda values: pd.array(values, dtype="Int64"),
+    lambda values: [pd.Series(values)],
+], ids=["series", "dataframe", "index", "extension-array", "nested-series"])
+@pytest.mark.parametrize("max_rows", [10, 200])
+def test_pandas_valued_index_labels_ignore_display_options(wrap, max_rows):
+    values = list(range(100))
+    changed = [*values[:50], 999, *values[51:]]
+    # Equal but distinct objects catch identity-only comparisons.
+    index = _object_index([wrap(values), wrap(changed), wrap(values)])
+    frame = pd.DataFrame({"x": [1, 2, 3]}, index=index)
+
+    with pd.option_context("display.max_rows", max_rows, "display.max_seq_items", max_rows):
+        profile = inspect(frame).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 2
+    assert profile.duplicate_count == 1
+    assert profile.is_unique is False
+
+
+def test_series_valued_index_labels_compare_values_index_name_and_dtype():
+    base = pd.Series([1.0, np.nan], index=["a", "b"], name="s")
+    index = _object_index([
+        base,
+        base.copy(),
+        base.rename("t"),
+        base.set_axis(["a", "c"]),
+        base.astype("Float64"),
+    ])
+    profile = inspect(pd.DataFrame({"x": range(5)}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 4
+    assert profile.duplicate_count == 1
+
+
+def test_custom_ambiguous_equality_index_labels_are_profiled():
+    class UnhashableArrayEq:
+        __hash__ = None
+
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __eq__(self, other: object) -> object:
+            return np.array([True, False])
+
+        def __str__(self) -> str:
+            return f"UnhashableArrayEq({self.label})"
+
+    class HashableArrayEq:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> object:
+            return np.array([True, False])
+
+        def __str__(self) -> str:
+            return f"HashableArrayEq({self.label})"
+
+    for cls in (UnhashableArrayEq, HashableArrayEq):
+        index = _object_index([cls("a"), cls("a"), cls("b"), None], name="custom")
+        context = inspect(pd.DataFrame({"value": [1, 2, 3, 4]}, index=index))
+        profile = context.profile.index
+
+        assert profile is not None
+        assert profile.names == ("custom",)
+        assert profile.dtypes == ("object",)
+        assert profile.level_count == 1
+        assert profile.unique_count == 2
+        assert profile.duplicate_count == 1
+        assert profile.missing_count == 1
+        assert profile.is_unique is False
+        assert "Index (custom): 2 unique / 4 rows; 1 duplicates; 1 rows with null index values." in context.to_context()
+
+        mixed = _object_index([cls("a"), cls("a"), str(cls("a")), np.array([1, 2]), "[1 2]"])
+        mixed_profile = inspect(pd.DataFrame({"value": range(len(mixed))}, index=mixed)).profile.index
+        assert mixed_profile is not None
+        assert mixed_profile.unique_count == 4
+        assert mixed_profile.duplicate_count == 1
+
+
+def test_multiindex_and_is_unique_fallbacks_remain_guarded(monkeypatch):
+    original_multi_unique = pd.MultiIndex.unique
+
+    def reject_multi_unique(self, level=None):
+        if tuple(self.names) == ("vec", "num"):
+            raise TypeError("cannot hash array level")
+        return original_multi_unique(self, level=level)
+
+    monkeypatch.setattr(pd.MultiIndex, "unique", reject_multi_unique)
+    multi = pd.MultiIndex(
+        levels=[_object_index([np.array([1, 2]), np.array([3, 4])], name="vec"), pd.Index([10, 20])],
+        codes=[[0, 0, -1, 1], [0, 0, 1, 1]],
+        names=["vec", "num"],
+        verify_integrity=False,
+    )
+    multi_context = inspect(pd.DataFrame({"value": [1, 2, 3, 4]}, index=multi))
+    multi_profile = multi_context.profile.index
+
+    assert multi_profile is not None
+    assert multi_profile.names == ("vec", "num")
+    assert multi_profile.level_count == 2
+    assert multi_profile.dtypes[0] == "object"
+    assert len(multi_profile.dtypes) == 2
+    assert multi_profile.unique_count == 3
+    assert multi_profile.duplicate_count == 1
+    assert multi_profile.missing_count == 1
+    assert multi_profile.is_unique is False
+
+    original_nunique = pd.Index.nunique
+    original_duplicated = pd.Index.duplicated
+    original_is_unique = pd.Index.is_unique
+    nunique_completed = False
+
+    def tracked_nunique(self, dropna=True):
+        nonlocal nunique_completed
+        result = original_nunique(self, dropna=dropna)
+        if self.name == "record_id":
+            nunique_completed = True
+        return result
+
+    def reject_duplicated(self, keep="first"):
+        if nunique_completed and self.name == "record_id":
+            raise ValueError("duplicated unavailable")
+        return original_duplicated(self, keep=keep)
+
+    def reject_is_unique(self):
+        if nunique_completed and self.name == "record_id":
+            raise ValueError("is_unique unavailable")
+        return original_is_unique.__get__(self, type(self))
+
+    monkeypatch.setattr(pd.Index, "nunique", tracked_nunique)
+    monkeypatch.setattr(pd.Index, "duplicated", reject_duplicated)
+    monkeypatch.setattr(pd.Index, "is_unique", property(reject_is_unique))
+
+    unique_with_null = inspect(
+        pd.DataFrame({"value": [1, 2, 3]}, index=pd.Index([10, 11, None], name="record_id"))
+    ).profile.index
+    assert unique_with_null is not None
+    assert unique_with_null.unique_count == 2
+    assert unique_with_null.duplicate_count == 0
+    assert unique_with_null.missing_count == 1
+    assert unique_with_null.is_unique is True
+
+    nunique_completed = False
+    repeated_with_nulls = inspect(
+        pd.DataFrame({"value": [1, 2, 3, 4]}, index=pd.Index([10, 10, None, None], name="record_id"))
+    ).profile.index
+    assert repeated_with_nulls is not None
+    assert repeated_with_nulls.unique_count == 1
+    assert repeated_with_nulls.duplicate_count == 2
+    assert repeated_with_nulls.missing_count == 2
+    assert repeated_with_nulls.is_unique is False
+
+
+def test_array_index_preserves_column_analysis_compatibility():
+    data = {"order_id": [101, 102, 103, 104], "revenue": [10.0, 20.0, 30.0, 40.0]}
+    baseline = inspect(pd.DataFrame(data, index=pd.Index(["a", "a", "b", "c"], name="tag")))
+    array_indexed = inspect(
+        pd.DataFrame(
+            data,
+            index=_object_index(
+                [np.array([1, 2]), np.array([1, 2]), np.array([3, 4]), np.array([5, 6])],
+                name="tag",
+            ),
+        )
+    )
+
+    assert baseline.profile.index is not None
+    assert array_indexed.profile.index is not None
+    assert array_indexed.profile.index.names == baseline.profile.index.names
+    assert array_indexed.profile.index.level_count == baseline.profile.index.level_count
+    assert array_indexed.profile.index.unique_count == baseline.profile.index.unique_count
+    assert array_indexed.profile.index.duplicate_count == baseline.profile.index.duplicate_count
+    assert array_indexed.profile.index.missing_count == baseline.profile.index.missing_count
+    assert array_indexed.profile.index.is_unique is baseline.profile.index.is_unique
+    assert array_indexed.columns == baseline.columns
+    assert array_indexed.grain == baseline.grain
+    assert array_indexed.candidate_keys == baseline.candidate_keys
+    assert array_indexed.warnings == baseline.warnings
+    assert array_indexed.metrics == baseline.metrics
+    assert array_indexed.to_dict()["columns"] == baseline.to_dict()["columns"]
 
 
 def test_single_level_multiindex_preserves_large_integer_distinct_counts():
