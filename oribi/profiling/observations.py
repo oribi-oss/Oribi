@@ -98,7 +98,10 @@ class AnalysisSession:
                 original_values = False
             else:
                 original_values = True
-            counts = counts[counts > 0]
+            # These index labels can themselves be arrays. On pandas 2.x
+            # converting a boolean Series indexer may probe such labels for
+            # __array_interface__. The mask is already in positional order.
+            counts = counts.iloc[counts.to_numpy() > 0]
             fallback_counts = (counts, original_values)
             distinct = len(counts)
         date_evidence = None
