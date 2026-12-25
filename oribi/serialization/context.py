@@ -75,8 +75,12 @@ def _render_with_evidence(sections: Sequence[Sequence[_ContextLine]], max_chars:
 
 
 def _compact_column_label(name: Any) -> str:
-    """Render a column label on one line for compact context only."""
-    return " ".join(str(name).split())
+    """Render a column label on one line for compact context only.
+
+    Empty or whitespace-only column names render as ``(empty)`` so they stay
+    visible in compact text without altering the underlying column name.
+    """
+    return " ".join(str(name).split()) or "(empty)"
 
 
 def _format_aggregations(operations: Any) -> str:
@@ -390,7 +394,12 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
 
     grain_lines = ["GRAIN"]
     if context.grain and context.grain.status == "estimated":
-        grain_columns = " + ".join(_compact_column_label(part) for part in context.grain.columns) or context.grain.label or "Unknown"
+        if context.grain.columns:
+            grain_columns = " + ".join(_compact_column_label(part) for part in context.grain.columns)
+        elif context.grain.label is not None:
+            grain_columns = _compact_column_label(context.grain.label)
+        else:
+            grain_columns = "Unknown"
         if len(context.grain.columns) > 1:
             description = "candidate composite observation grain"
         elif any(column.name in context.grain.columns and column.logical_type == "temporal" for column in context.columns):

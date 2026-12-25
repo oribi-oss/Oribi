@@ -74,7 +74,7 @@ class DatasetContext:
     def summary(self) -> str:
         """Summarize the profile, inferred grain, and up to three warnings.
 
-        An estimated grain with an empty column name is shown as `(empty)`.
+        Empty column names in an estimated grain are shown as `(empty)`.
         """
         rows = self.profile.row_count
         cols = self.profile.column_count
@@ -82,7 +82,12 @@ class DatasetContext:
         if self.profile.duplicate_row_count:
             parts.append(f"{self.profile.duplicate_row_count:,} duplicate rows observed.")
         if self.grain and self.grain.status == "estimated" and self.grain.label is not None:
-            label = self.grain.label or "(empty)"
+            label = (
+                " + ".join(column or "(empty)" for column in self.grain.columns)
+                if "" in self.grain.columns
+                and self.grain.label == " + ".join(self.grain.columns)
+                else self.grain.label or "(empty)"
+            )
             parts.append(f"Likely grain: {label} (confidence {self.grain.confidence:.2f}).")
         elif self.grain:
             parts.append("Likely grain could not be determined confidently.")

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from oribi import ProfileOptions, inspect
+from oribi import GrainContext, ProfileOptions, inspect
 from oribi.models.evidence import CategoricalContext
 from oribi.serialization.context import _format_aggregations, _format_range_value
 from oribi.serialization.dict import _normalize
@@ -888,6 +888,39 @@ def test_summary_reports_estimated_grain_for_empty_column_name():
     assert f"Likely grain: (empty) (confidence {context.grain.confidence:.2f})." in context.summary()
 
 
+def test_summary_preserves_custom_grain_label_for_named_columns():
+    context = inspect(pd.DataFrame({
+        "order_id": [1, 1, 2, 2],
+        "line_id": [1, 2, 1, 2],
+    }))
+    grain = GrainContext(
+        status="estimated",
+        label="Order line",
+        columns=("order_id", "line_id"),
+        confidence=0.85,
+    )
+
+    summary = replace(context, grain=grain).summary()
+
+    assert "Likely grain: Order line (confidence 0.85)." in summary
+    assert "Likely grain: order_id + line_id" not in summary
+
+
+@pytest.mark.parametrize("data", [
+    {"": ["a", "b", "c", "d"]},
+    {"": ["a", "a", "b", "b"], "region": ["e", "w", "e", "w"]},
+], ids=["single", "composite"])
+def test_summary_preserves_custom_grain_label_for_empty_column_names(data):
+    context = inspect(pd.DataFrame(data))
+    assert context.grain is not None
+    assert "" in context.grain.columns
+
+    summary = replace(context, grain=replace(context.grain, label="Order line")).summary()
+
+    assert f"Likely grain: Order line (confidence {context.grain.confidence:.2f})." in summary
+    assert "(empty)" not in summary
+
+
 def test_summary_distinguishes_named_and_undetermined_grain():
     named = inspect(pd.DataFrame({"row_id": [10, 20, 30, 40]}))
     undetermined = inspect(pd.DataFrame({"region": ["east", "east", "west", "west"]}))
@@ -920,6 +953,164 @@ def test_markdown_renders_empty_column_names_in_relationships():
 
     assert "- **(empty)** groups observations" in markdown
     assert "- **(empty) → region: one_to_one**" in markdown
+
+
+def test_compact_context_renders_empty_column_name_in_single_grain():
+    context = inspect(pd.DataFrame({"": [1, 2, 3, 4]}))
+
+    assert context.grain is not None
+    assert context.grain.status == "estimated"
+    assert context.grain.columns == ("",)
+    assert context.grain.label == ""
+
+    rendered = context.to_context()
+    lines = rendered.splitlines()
+    grain_index = lines.index("GRAIN")
+    assert lines[grain_index + 1] == (
+        f"(empty) · candidate observation grain · {context.grain.confidence:.0%} confidence"
+    )
+    assert "Unknown · candidate observation grain" not in rendered
+    assert "Unknown · insufficient evidence" not in rendered
+    assert "- (empty): " in rendered
+    assert "- (empty) appears to uniquely identify observations" in rendered
+    assert "\n(empty)\n" in rendered
+    assert "- :" not in rendered
+
+    truncated = context.to_context(max_chars=180)
+    assert len(truncated) <= 180
+    assert truncated.endswith("[Context truncated.]")
+    assert f"(empty) · candidate observation grain · {context.grain.confidence:.0%} confidence" in truncated
+    col = context.get_column("")
+    assert f"- (empty): {col.dtype}/{col.semantic.role}" in truncated
+
+    assert col.name == ""
+    exported = context.to_dict()
+    assert exported["grain"]["columns"] == [""]
+    assert exported["grain"]["label"] == ""
+    assert exported["columns"][0]["name"] == ""
+    assert json.loads(context.to_json()) == exported
+
+
+def test_composite_empty_column_grain_renders_consistently_across_text_outputs():
+    context = inspect(pd.DataFrame({
+        "": ["a", "a", "b", "b"],
+        "region": ["e", "w", "e", "w"],
+    }))
+
+    assert context.grain is not None
+    assert context.grain.status == "estimated"
+    assert context.grain.columns == ("", "region")
+    assert context.grain.label == " + region"
+
+    summary = context.summary()
+    assert f"Likely grain: (empty) + region (confidence {context.grain.confidence:.2f})." in summary
+    assert "Likely grain:  + region" not in summary
+
+    rendered = context.to_context()
+    lines = rendered.splitlines()
+    grain_index = lines.index("GRAIN")
+    assert lines[grain_index + 1] == (
+        f"(empty) + region · candidate composite observation grain · {context.grain.confidence:.0%} confidence"
+    )
+    assert "- (empty): categorical dimension" in rendered
+    assert "- (empty) + region jointly identify an observation" in rendered
+    assert "- (empty) groups observations" in rendered
+    assert "- (empty): 2 unique / 4 rows" in rendered
+    assert "\n(empty)\n" in rendered
+    assert "- :" not in rendered
+
+    markdown = context.to_markdown()
+    assert "**(empty) + region** · candidate observation grain" in markdown
+
+    exported = context.to_dict()
+    assert exported["grain"]["columns"] == ["", "region"]
+    assert exported["grain"]["label"] == " + region"
+    assert exported["columns"][0]["name"] == ""
+    assert json.loads(context.to_json()) == exported
+
+
+def test_compact_context_and_summary_distinguish_unnamed_grain_from_no_grain():
+    unnamed_grain = inspect(pd.DataFrame({"": [1, 2, 3, 4]}))
+    no_grain_empty_col = inspect(pd.DataFrame({"": ["a", "a", "b", "b"]}))
+    no_grain_named_col = inspect(pd.DataFrame({"region": ["east", "east", "west", "west"]}))
+    named_single = inspect(pd.DataFrame({"row_id": [10, 20, 30, 40]}))
+    named_composite = inspect(pd.DataFrame({
+        "store": ["a", "a", "b", "b"],
+        "region": ["e", "w", "e", "w"],
+    }))
+
+    assert "GRAIN\n(empty) · candidate observation grain · 50% confidence" in unnamed_grain.to_context()
+    assert "Likely grain: (empty) (confidence 0.50)." in unnamed_grain.summary()
+
+    for undetermined in (no_grain_empty_col, no_grain_named_col):
+        assert undetermined.grain is not None
+        assert undetermined.grain.status == "undetermined"
+        assert "GRAIN\nUnknown · insufficient evidence" in undetermined.to_context()
+        assert "Likely grain could not be determined confidently." in undetermined.summary()
+        assert "Likely grain:" not in undetermined.summary()
+    assert "- (empty): categorical dimension" in no_grain_empty_col.to_context()
+    assert "- :" not in no_grain_empty_col.to_context()
+
+    assert "GRAIN\nrow_id · candidate observation grain · 50% confidence" in named_single.to_context()
+    assert "Likely grain: row_id (confidence 0.50)." in named_single.summary()
+
+    assert "GRAIN\nregion + store · candidate composite observation grain · 50% confidence" in named_composite.to_context()
+    assert "Likely grain: region + store (confidence 0.50)." in named_composite.summary()
+
+
+def test_compact_context_and_summary_handle_empty_and_whitespace_grain_edge_cases():
+    base = inspect(pd.DataFrame({"": [1, 2, 3, 4], "region": ["e", "w", "e", "w"]}))
+    assert base.grain is not None
+
+    # Empty component in trailing position of a composite grain.
+    trailing_empty = replace(
+        base,
+        grain=replace(base.grain, status="estimated", columns=("region", ""), label="region + "),
+    )
+    assert f"Likely grain: region + (empty) (confidence {base.grain.confidence:.2f})." in trailing_empty.summary()
+    assert (
+        f"GRAIN\nregion + (empty) · candidate composite observation grain · {base.grain.confidence:.0%} confidence"
+        in trailing_empty.to_context()
+    )
+
+    # Estimated grain with no columns tuple still renders empty or missing labels cleanly.
+    label_only_empty = replace(
+        base,
+        grain=replace(base.grain, status="estimated", columns=(), label=""),
+    )
+    assert f"Likely grain: (empty) (confidence {base.grain.confidence:.2f})." in label_only_empty.summary()
+    assert (
+        f"GRAIN\n(empty) · candidate observation grain · {base.grain.confidence:.0%} confidence"
+        in label_only_empty.to_context()
+    )
+
+    label_only_missing = replace(
+        base,
+        grain=replace(base.grain, status="estimated", columns=(), label=None),
+    )
+    assert "Likely grain could not be determined confidently." in label_only_missing.summary()
+    assert (
+        f"GRAIN\nUnknown · candidate observation grain · {base.grain.confidence:.0%} confidence"
+        in label_only_missing.to_context()
+    )
+
+    # Whitespace-only column names collapse to (empty) in compact context without losing raw names.
+    whitespace = inspect(pd.DataFrame({"   ": [1, 2, 3, 4]}))
+    assert whitespace.grain is not None
+    assert whitespace.grain.status == "estimated"
+    assert whitespace.grain.columns == ("   ",)
+    whitespace_ctx = whitespace.to_context()
+    assert (
+        f"GRAIN\n(empty) · candidate observation grain · {whitespace.grain.confidence:.0%} confidence"
+        in whitespace_ctx
+    )
+    assert "- :" not in whitespace_ctx
+    assert whitespace.get_column("   ").name == "   "
+    assert whitespace.to_dict()["grain"]["columns"] == ["   "]
+
+    # High-missingness warnings on an empty column name also render visibly in compact context.
+    missing_empty = inspect(pd.DataFrame({"": ["a", "b", "c", None]}))
+    assert "⚠ (empty) · 25% missing" in missing_empty.to_context()
 
 
 def _frame_with_two_temporal_gaps(extra=None):
