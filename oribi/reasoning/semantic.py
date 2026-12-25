@@ -204,6 +204,8 @@ def infer_semantic(
 
     is_low_cardinality_numeric = (
         logical_type == "numeric"
+        and row_count >= 2
+        and distinct >= 1
         and (not is_float or label_name)
         and not unique_named_measure
         and (
@@ -221,7 +223,7 @@ def infer_semantic(
         if measure_name and not is_low_cardinality_numeric:
             measure_score += .08
             evidence.append(Evidence("name_measure_hint", "Column name supports a quantitative measure"))
-        if is_float and not label_name and not explicit_identifier_name:
+        if (is_decimal or (is_float and not ((code_name or soft_identifier_name) and not has_fractional_values))) and not label_name and not explicit_identifier_name:
             measure_score += .08
             # Decimal values may be stored as integers by the SQL engine.
             if not is_decimal:
@@ -232,7 +234,7 @@ def infer_semantic(
         if negative_count > 0 and not label_name and not is_low_cardinality_numeric:
             measure_score += .06
             evidence.append(Evidence("negative_numeric_values", "Negative numeric values are consistent with signed measurements", {"negative_count": negative_count}))
-        if has_dispersion and not label_name and not is_low_cardinality_numeric and not explicit_identifier_name and (measure_name or is_float or rate < .98):
+        if has_dispersion and not label_name and not is_low_cardinality_numeric and not (explicit_identifier_name or code_name or soft_identifier_name) and (measure_name or is_float or rate < .98):
             measure_score += .06
             evidence.append(Evidence("numeric_value_variability", "Numeric values exhibit non-zero dispersion", {"standard_deviation": std}))
         if distinct <= 1 or std == 0:
@@ -242,7 +244,7 @@ def infer_semantic(
                 votes["identifier"] = min(votes["identifier"], .48)
             if std == 0:
                 evidence.append(Evidence("constant_numeric_values", "Numeric values have zero dispersion"))
-        if "identifier" in votes and (negative_count > 0 or has_fractional_values or (is_float and not explicit_identifier_name)):
+        if "identifier" in votes and (negative_count > 0 or has_fractional_values or (is_float and not (explicit_identifier_name or code_name or soft_identifier_name))):
             # Negative or fractional values conflict with entity identifier semantics.
             votes["identifier"] = round(votes["identifier"] * .60, 2)
             evidence.append(Evidence("non_identifier_numeric_domain", "Floating-point or negative values conflict with entity identity"))

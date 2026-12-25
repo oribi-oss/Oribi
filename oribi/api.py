@@ -236,6 +236,10 @@ def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> Datas
     structural_roles = {
         name: semantics[name].role for name in names
         if observations[name].date_evidence is None
+        and not (
+            (stats[name].negative_count or 0) > 0
+            and any(e.code == "non_identifier_numeric_domain" for e in semantics[name].evidence)
+        )
     }
     exact_distinct = {name: obs.distinct_count_exact for name, obs in observations.items()}
     # Elapsed durations cannot identify rows, whichever dtype stores them.
