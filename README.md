@@ -195,6 +195,14 @@ Top values are ranked by frequency using pandas equality and counts. Ties use a 
 
 `to_dict`, `to_json`, `to_markdown`, and `to_context` accept `include_values`. `summary()` does not. With the default `include_values=False`, those four exports omit sampled cell values and exact bounds. Dictionary and JSON exports still keep `top_frequencies` (the counts, without the sampled values) and omit strings in evidence details. They also omit means, medians, standard deviations, skewness, and quantiles when fewer than three values contributed to them. For numeric columns, contributors are the finite values, so infinities do not count toward the threshold; other columns use the non-missing count. Missing and completeness counts are kept. This includes standard deviations repeated in semantic and recommendation evidence; the statement that values vary remains available.
 
+In default dictionary and JSON exports, a detail that becomes text during serialization
+(for example, a NumPy timestamp) is also omitted. A sequence with a text element at
+any nesting depth is omitted as a unit to keep related positions together. A nested
+mapping retains its own non-text entries. For example, a detail containing
+`{"pairs": [["east", 2]], "counts": [[1, 2]]}` exports as `{"counts": [[1, 2]]}`.
+This rule applies to detail values. Mapping keys, evidence statements, warning messages
+and other labels are still visible.
+
 You can explicitly include local values and bounds when exporting:
 
 ```python
