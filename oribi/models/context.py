@@ -99,4 +99,6 @@ class DatasetContext:
                     preview = shorten(warning.title, width=140, placeholder="…") or warning.code
                 findings.append(f"[{warning.severity}] {preview}")
             parts.append("Key findings: " + " · ".join(findings))
-        return " ".join(parts)
+        from ..serialization.lines import one_line
+
+        return one_line(" ".join(parts))

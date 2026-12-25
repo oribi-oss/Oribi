@@ -9,6 +9,7 @@ from ..models.evidence import Warning
 from .aggregations import aggregation_conditions
 from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
+from .lines import category_text, one_line, sample_text
 from .semantic_type import describe_semantic_type
 
 
@@ -197,7 +198,7 @@ def _relationship_lines(context: Any) -> list[str]:
                 f"- {_compact_column_label(relation.source_column)} → {_compact_column_label(relation.target_column)}: observed functional dependency "
                 f"({evidence}; {relation.coverage:.0%} coverage; {relation.confidence:.0%} confidence)"
             )
-    return lines if len(lines) > 1 else []
+    return [one_line(line) for line in lines] if len(lines) > 1 else []
 
 
 def _column_role_lines(context: Any) -> list[_ContextLine]:
@@ -220,7 +221,7 @@ def _column_role_lines(context: Any) -> list[_ContextLine]:
             evidence.statement for evidence in column.semantic.evidence
             if evidence.code in {"iso_temporal_values", "temporal_object_values"}
         ), "")
-        temporal_detail = f" · {basis}" if basis else ""
+        temporal_detail = f" · {one_line(basis)}" if basis else ""
         type_detail = f" · role confidence is the percentage shown; {semantic_type}" if semantic_type else ""
         if temporal_detail or type_detail:
             lines.append(_OptionalText(line, evidence=temporal_detail, semantic=type_detail))
@@ -244,7 +245,10 @@ def _cardinality_lines(context: Any) -> list[_ContextLine]:
             line += f"; {card.missing_count:,} missing ({card.missing_rate:.0%})"
             line += f"; average {card.average_records_per_value:.2f} records/value"
             line += f" (min {card.minimum_records_per_value}, max {card.maximum_records_per_value})"
-        lines.append(_OptionalText(line, evidence=f" · {card.constancy.statement}") if card.constancy else line)
+        if card.constancy:
+            lines.append(_OptionalText(line, evidence=f" · {one_line(card.constancy.statement)}"))
+        else:
+            lines.append(line)
     return lines if len(lines) > 1 else []
 
 
@@ -311,7 +315,7 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
     lines: list[_ContextLine] = ["METRICS"]
     for metric in metrics:
         sql = _compact_metric_sql(metric.sql)
-        line = f"- {metric.name} ({metric.confidence:.0%} confidence): {sql}"
+        line = f"- {one_line(metric.name)} ({metric.confidence:.0%} confidence): {sql}"
         caveats = [" ".join(caveat.split()) for caveat in metric.caveats]
         # Keep caveats that affect SQL validity with the SQL even when
         # optional evidence is dropped, or omit the entire metric if it cannot fit.
@@ -381,7 +385,10 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         header.append(f"Duplicate rows: {p.duplicate_row_count:,}")
     header.append("Confidence percentages are heuristic scores, not probabilities.")
     if p.index is not None:
-        labels = ", ".join(str(name) if name is not None else f"level {i}" for i, name in enumerate(p.index.names))
+        labels = ", ".join(
+            one_line(name) if name is not None else f"level {i}"
+            for i, name in enumerate(p.index.names)
+        )
         header.append(
             f"Index ({labels}): {p.index.unique_count:,} unique / {p.row_count:,} rows; "
             f"{p.index.duplicate_count:,} duplicates; {p.index.missing_count:,} rows with null index values. "
@@ -405,7 +412,7 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
             evidence.statement for evidence in context.grain.evidence
             if evidence.code == "unverified_named_key"
         ]
-        grain_lines.extend(unverified_keys[:3])
+        grain_lines.extend(one_line(statement) for statement in unverified_keys[:3])
 
     all_warnings = list(context.warnings)
     for col in context.columns:
@@ -421,7 +428,7 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
                 continue
             message = f"\u26a0 {_compact_column_label(column.name)} \u00b7 {column.statistics.missing_rate:.0%} missing"
         else:
-            message = f"\u26a0 {warning.message}"
+            message = f"\u26a0 {one_line(warning.message)}"
         if warning.evidence:
             basis = " ".join(warning.evidence[0].statement.split())
             warning_lines.append(_OptionalText(message, evidence=f" · {basis}"))
@@ -486,9 +493,13 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
                              f"- {label}: {operations_line}"))
         optional_values = ""
         if include_values and col.categories is not None:
-            optional_values = "\n" + format_categories(col.categories, s.distinct_count)
+            optional_values = "\n" + format_categories(
+                col.categories, s.distinct_count, escape=category_text,
+            )
         elif include_values and s.top_values:
-            optional_values = "\nLocal value samples: " + ", ".join(f"{v} ({n})" for v, n in s.top_values)
+            optional_values = "\nLocal value samples: " + ", ".join(
+                f"{sample_text(v)} ({n})" for v, n in s.top_values
+            )
         if optional_values:
             last = fields[-1]
             fields[-1] = _OptionalText(last, values=optional_values) if isinstance(last, str) else last._replace(values=optional_values)
@@ -544,7 +555,7 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
     if warning_lines:
         prioritized = prioritize_warnings(all_warnings)
         selected_warnings = prioritized[:10]
-        warning_messages = [f"\u26a0 {warning.message}" for warning in selected_warnings]
+        warning_messages = [f"\u26a0 {one_line(warning.message)}" for warning in selected_warnings]
         if len(prioritized) > len(selected_warnings):
             warning_messages.append(
                 f"{len(prioritized) - len(selected_warnings)} additional warnings omitted."

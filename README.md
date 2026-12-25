@@ -205,6 +205,12 @@ json_text = context.to_json(include_values=True)
 
 Opt-in text reports quote string category labels to distinguish them from numeric values. Compact reports include category lists only when space remains after analytical guidance, evidence, and numeric semantic type details.
 
+Compact reports keep a label or warning on one line. In the local sample list, line
+breaks appear as escapes and literal backslashes are doubled. For example, an actual
+line feed appears as `\n` and a backslash followed by n appears as `\\n`. Quoted SQL
+identifiers retain their original whitespace. Use the dictionary or JSON output to
+retrieve exact names and the opt-in sample values.
+
 Since Oribi 0.2.0, dictionary and JSON exports use `schema_version: "2"`. Update consumers that expect schema version 1 or depend on the previous Markdown or compact text layout. Use `include_values=True` when callers need local samples and bounds in version 2.
 
 Oribi 0.3.0 adds metric definitions and profiling fields to schema version 2. Oribi 0.5.0 adds optional numeric semantic types and their evidence within the same schema. Opt-in dictionary and JSON exports raise `ValueError` if two sampled mapping keys would serialize to the same key.
