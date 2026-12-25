@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from numbers import Real
 
 import numpy as np
@@ -1425,3 +1425,152 @@ def test_markdown_points_to_canonical_sql_when_it_cannot_show_it_verbatim():
     metric_line = next(line for line in context.to_markdown().splitlines() if f"({metric.name} · " in line)
     assert "SQL not shown" in metric_line and "DatasetContext.metrics" in metric_line
     assert "SUM(" not in metric_line
+
+
+@dataclass(frozen=True)
+class _RequiredTag:
+    key: int
+
+
+@dataclass
+class _DefaultTag:
+    key: int = 1
+
+
+@dataclass
+class _ItemFieldTag:
+    item: type = int
+
+
+@dataclass
+class _ItemMethodTag:
+    @staticmethod
+    def item():
+        raise AssertionError("Exporting a dataclass type must not call item()")
+
+
+@dataclass
+class _FactoryTag:
+    items: list[int] = field(default_factory=list)
+
+
+@dataclass
+class _EmptyTag:
+    pass
+
+
+@dataclass(slots=True)
+class _SlottedTag:
+    key: int
+
+
+class _PlainTag:
+    key: int
+
+
+@dataclass(frozen=True)
+class _TagEnvelope:
+    label: str
+    tag_type: type
+
+
+@pytest.mark.parametrize(
+    "tag_type",
+    [
+        pytest.param(_RequiredTag, id="required-field"),
+        pytest.param(_DefaultTag, id="defaulted-field"),
+        pytest.param(_ItemFieldTag, id="callable-item-field"),
+        pytest.param(_ItemMethodTag, id="item-method-must-not-run"),
+        pytest.param(_FactoryTag, id="default-factory"),
+        pytest.param(_EmptyTag, id="empty-dataclass"),
+        pytest.param(_SlottedTag, id="slotted-dataclass"),
+        pytest.param(_PlainTag, id="plain-class-control"),
+    ],
+)
+def test_structured_exports_stringify_dataclass_types_in_index_names(tag_type):
+    index = pd.Index(["a", "b", "c"], name=tag_type)
+    context = inspect(pd.DataFrame({"amount": [1, 2, 3]}, index=index))
+
+    exported = context.to_dict()
+    assert exported["profile"]["index"]["names"] == [str(tag_type)]
+    assert type(exported["profile"]["index"]["names"][0]) is str
+    assert json.loads(context.to_json()) == exported
+    assert context.profile.index is not None
+    assert context.profile.index.names == (tag_type,)
+
+
+def test_structured_exports_stringify_dataclass_types_in_multiindex_names():
+    index = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)], names=[_RequiredTag, _DefaultTag])
+    context = inspect(pd.DataFrame({"amount": [1, 2]}, index=index))
+
+    exported = context.to_dict()
+    assert exported["profile"]["index"]["names"] == [str(_RequiredTag), str(_DefaultTag)]
+    assert json.loads(context.to_json()) == exported
+    assert context.profile.index is not None
+    assert context.profile.index.names == (_RequiredTag, _DefaultTag)
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        pytest.param(_RequiredTag, str(_RequiredTag), id="required-field"),
+        pytest.param(_DefaultTag, str(_DefaultTag), id="defaulted-field"),
+        pytest.param(_SlottedTag, str(_SlottedTag), id="slotted-dataclass"),
+        pytest.param(
+            [_RequiredTag, _DefaultTag],
+            [str(_RequiredTag), str(_DefaultTag)],
+            id="nested-list",
+        ),
+        pytest.param(
+            {"required": _RequiredTag, "defaulted": _DefaultTag},
+            {"required": str(_RequiredTag), "defaulted": str(_DefaultTag)},
+            id="nested-mapping",
+        ),
+        pytest.param(_PlainTag, str(_PlainTag), id="plain-class-control"),
+    ],
+)
+def test_structured_exports_stringify_dataclass_types_in_object_cells(sample, expected):
+    context = inspect(pd.DataFrame({"kind": [sample]}))
+
+    default_export = context.to_dict()
+    default_json = context.to_json()
+    assert default_export["columns"][0]["statistics"]["top_values"] == []
+    assert default_export["columns"][0]["categories"]["values"] == []
+    assert json.loads(default_json) == default_export
+    assert "_RequiredTag" not in default_json
+    assert "_DefaultTag" not in default_json
+    assert "_SlottedTag" not in default_json
+    assert "_PlainTag" not in default_json
+
+    opt_in_export = context.to_dict(include_values=True)
+    assert opt_in_export["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
+    assert opt_in_export["columns"][0]["categories"]["values"] == [[expected, 1]]
+    assert json.loads(context.to_json(include_values=True)) == opt_in_export
+
+
+def test_structured_exports_still_expand_dataclass_instances():
+    instance = _RequiredTag(key=7)
+    index_context = inspect(
+        pd.DataFrame({"amount": [1, 2, 3]}, index=pd.Index(["a", "b", "c"], name=instance))
+    )
+    index_exported = index_context.to_dict()
+    assert index_exported["profile"]["index"]["names"] == [{"key": 7}]
+    assert json.loads(index_context.to_json()) == index_exported
+
+    cell_context = inspect(pd.DataFrame({"kind": [instance]}))
+    assert cell_context.to_dict()["columns"][0]["statistics"]["top_values"] == []
+    cell_opt_in = cell_context.to_dict(include_values=True)
+    assert cell_opt_in["columns"][0]["statistics"]["top_values"] == [[{"key": 7}, 1]]
+    assert cell_opt_in["columns"][0]["categories"]["values"] == [[{"key": 7}, 1]]
+    assert json.loads(cell_context.to_json(include_values=True)) == cell_opt_in
+
+    envelope = _TagEnvelope(label="self", tag_type=_TagEnvelope)
+    envelope_context = inspect(pd.DataFrame({"kind": [envelope]}))
+    envelope_opt_in = envelope_context.to_dict(include_values=True)
+    assert envelope_opt_in["columns"][0]["statistics"]["top_values"] == [
+        [{"label": "self", "tag_type": str(_TagEnvelope)}, 1]
+    ]
+    assert json.loads(envelope_context.to_json(include_values=True)) == envelope_opt_in
+
+    assert _normalize(_RequiredTag) == str(_RequiredTag)
+    assert _normalize(instance) == {"key": 7}
