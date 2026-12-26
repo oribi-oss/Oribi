@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from itertools import combinations
+from typing import cast
 
 import pandas as pd
 
@@ -174,15 +175,23 @@ def select_grain(
 def _is_row_position(series: pd.Series, stats: StatisticsContext) -> bool:
     """Test whether a verified single key enumerates the zero- or one-based row positions."""
     # For distinct integers, these endpoints certify the entire range even after a shuffle.
-    return (
-        _ROW_POSITION_NAME.fullmatch(str(series.name)) is not None
-        and stats.minimum in (0, 1)
-        and stats.maximum == int(stats.minimum) + len(series) - 1
-        and (
-            pd.api.types.is_integer_dtype(series.dtype)
-            or pd.api.types.infer_dtype(series, skipna=False) == "integer"
-        )
+    if (
+        _ROW_POSITION_NAME.fullmatch(str(series.name)) is None
+        or stats.minimum not in (0, 1)
+        or stats.maximum != int(stats.minimum) + len(series) - 1
+    ):
+        return False
+    if pd.api.types.is_integer_dtype(series.dtype):
+        return True
+    is_sparse_object = isinstance(series.dtype, pd.SparseDtype) and pd.api.types.is_object_dtype(
+        series.dtype.subtype
     )
+    values = (
+        pd.Series(cast(pd.arrays.SparseArray, series.array).to_dense(), dtype=object)
+        if is_sparse_object
+        else series
+    )
+    return pd.api.types.infer_dtype(values, skipna=False) == "integer"
 
 
 def detect_keys(

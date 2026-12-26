@@ -179,6 +179,97 @@ def test_row_id_without_a_positional_range_can_establish_grain(identifiers):
     assert inspect(pd.DataFrame({"row_id": identifiers})).grain.columns == ("row_id",)
 
 
+@pytest.mark.parametrize(
+    ("name", "values", "fill_value"),
+    [
+        pytest.param("row_id", [0, 1, 2, 3], None, id="zero-based-default-fill"),
+        pytest.param("row_id", [0, 1, 2, 3], 0, id="zero-based-implicit-fill"),
+        pytest.param("RowNumber", [3, 1, 4, 2], None, id="one-based-shuffled"),
+    ],
+)
+def test_sparse_object_row_positions_match_dense_without_establishing_grain(
+    name, values, fill_value,
+):
+    sparse_dtype = (
+        pd.SparseDtype(object) if fill_value is None else pd.SparseDtype(object, fill_value=fill_value)
+    )
+    sparse_series = pd.Series(pd.arrays.SparseArray(values, dtype=sparse_dtype), name=name)
+    sparse_frame = pd.DataFrame({name: sparse_series, "amount": [10.0, 20.0, 30.0, 40.0]})
+    dense_frame = pd.DataFrame({
+        name: pd.Series(values, dtype=object),
+        "amount": [10.0, 20.0, 30.0, 40.0],
+    })
+    expected_frame = sparse_frame.copy(deep=True)
+
+    sparse_ctx = inspect(sparse_frame)
+    dense_ctx = inspect(dense_frame)
+
+    assert sparse_ctx.get_column(name).dtype == str(sparse_series.dtype)
+    assert [(key.columns, key.verified_unique) for key in sparse_ctx.candidate_keys] == [
+        ((name,), True),
+    ]
+    assert sparse_ctx.grain == dense_ctx.grain
+    assert sparse_ctx.grain.status == "undetermined"
+    assert sparse_ctx.grain.columns == ()
+    evidence, = sparse_ctx.grain.evidence
+    assert evidence.code == "positional_keys_only"
+    assert tuple(evidence.details["columns"]) == (name,)
+    assert sparse_ctx.to_dict()["grain"] == dense_ctx.to_dict()["grain"]
+    pd.testing.assert_frame_equal(sparse_frame, expected_frame)
+
+
+def test_sparse_object_row_position_does_not_displace_business_keys():
+    frame = pd.DataFrame({
+        "row_id": pd.Series(pd.arrays.SparseArray([0, 1, 2, 3], dtype=pd.SparseDtype(object))),
+        "store": ["east", "east", "west", "west"],
+        "sku": ["a", "b", "a", "b"],
+    })
+    context = inspect(frame)
+
+    assert context.grain.status == "estimated"
+    assert context.grain.columns == ("sku", "store")
+    assert {key.columns for key in context.candidate_keys if key.verified_unique} == {
+        ("row_id",), ("sku", "store"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [
+        pytest.param("row_id", [0, 1, 3, 5], id="non-contiguous-integers"),
+        pytest.param("row_id", [0.0, 1.0, 2.0, 3.0], id="integral-floats"),
+        pytest.param("row_id", ["r1", "r2", "r3", "r4"], id="strings"),
+        pytest.param("shipment_id", [0, 1, 2, 3], id="business-identifier"),
+    ],
+)
+def test_sparse_object_non_positional_keys_still_establish_grain(name, values):
+    sparse_frame = pd.DataFrame({
+        name: pd.Series(pd.arrays.SparseArray(values, dtype=pd.SparseDtype(object))),
+    })
+    dense_frame = pd.DataFrame({name: pd.Series(values, dtype=object)})
+
+    sparse_ctx = inspect(sparse_frame)
+    dense_ctx = inspect(dense_frame)
+
+    assert sparse_ctx.grain == dense_ctx.grain
+    assert sparse_ctx.grain.status == "estimated"
+    assert sparse_ctx.grain.columns == (name,)
+
+
+def test_sparse_integer_row_positions_remain_positional_only():
+    frame = pd.DataFrame({
+        "row_id": pd.Series(pd.arrays.SparseArray([0, 1, 2, 3])),
+        "amount": [10.0, 20.0, 30.0, 40.0],
+    })
+    context = inspect(frame)
+
+    assert context.grain.status == "undetermined"
+    assert context.grain.columns == ()
+    evidence, = context.grain.evidence
+    assert evidence.code == "positional_keys_only"
+    assert tuple(evidence.details["columns"]) == ("row_id",)
+
+
 def test_composite_candidate_is_detected_without_single_key():
     frame = pd.DataFrame({
         "order_id": [1001, 1001, 1002, 1002],
