@@ -164,8 +164,9 @@ def _running_total_grains(
 def inspect(df: pd.DataFrame, *, options: ProfileOptions | None = None) -> DatasetContext:
     """Profile a pandas DataFrame and return its analytical context snapshot.
 
-    The returned context contains no reference to ``df``. Sampled built-in lists
-    and dictionaries are copied, including those nested within them. Temporal
+    The returned context contains no reference to ``df``. Sampled built-in lists,
+    dictionaries, bytearrays and sets are copied, including when nested inside
+    lists, tuples or dictionary values. Set members are copied by reference. Temporal
     role inference for string or object columns preserves their stored values.
     For a MultiIndex, ``profile.index.dtypes`` follows the order of the levels
     regardless of their names.

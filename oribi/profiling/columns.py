@@ -34,11 +34,17 @@ def _snapshot_top_value(value: Any, copies: dict[int, Any]) -> Any:
         # with each item detached so a later edit to the source cannot reach
         # into an exported snapshot (issue #47 covered bare list and dict cells).
         return tuple(_snapshot_top_value(item, copies) for item in value)
-    if kind is not list and kind is not dict:
+    if kind is not list and kind is not dict and kind is not bytearray and kind is not set:
         return value
 
     identity = id(value)
     if identity in copies:
+        return copies[identity]
+
+    # Byte buffers and sets can change in place. Copy the built-in container
+    # once, preserving shared references without invoking subclass copy hooks.
+    if kind is bytearray or kind is set:
+        copies[identity] = value.copy()
         return copies[identity]
 
     # Register the copy before visiting children so cycles keep their shape.
