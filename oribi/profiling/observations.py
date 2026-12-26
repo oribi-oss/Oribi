@@ -65,14 +65,32 @@ class AnalysisSession:
         self._unique_partitions: dict[tuple[str, ...], bool] = {}
 
     def has_unique_partition(self, columns: tuple[str, ...]) -> bool:
-        """Check that every declared key is complete and occurs once."""
-        key = tuple(sorted(columns))
+        """Check that every declared key is complete, exact, and occurs once."""
+        key = tuple(sorted(set(columns)))
+        if not key:
+            return False
         if key not in self._unique_partitions:
-            try:
-                values = self.frame[list(key)]
-                unique = not values.isna().any().any() and not values.duplicated().any()
-            except (TypeError, ValueError, NotImplementedError, AttributeError):
+            observations = tuple(self.observe(name) for name in key)
+            if any(not obs.distinct_count_exact or obs.missing_count for obs in observations):
                 unique = False
+            elif len(key) == 1:
+                unique = observations[0].distinct_count == len(self.frame)
+            else:
+                try:
+                    if any(isinstance(obs.series.dtype, pd.SparseDtype) for obs in observations):
+                        values = pd.DataFrame({
+                            obs.name: (
+                                pd.Series(cast(pd.arrays.SparseArray, obs.series.array).to_dense())
+                                if isinstance(obs.series.dtype, pd.SparseDtype)
+                                else obs.series.reset_index(drop=True)
+                            )
+                            for obs in observations
+                        })
+                    else:
+                        values = self.frame[list(key)]
+                    unique = not values.duplicated().any()
+                except (TypeError, ValueError, NotImplementedError, AttributeError):
+                    unique = False
             self._unique_partitions[key] = unique
         return self._unique_partitions[key]
 

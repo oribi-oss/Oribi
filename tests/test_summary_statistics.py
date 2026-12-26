@@ -305,3 +305,75 @@ def test_ordinal_labels_and_unrelated_words_are_not_summary_statistics():
         assert all(e.code != "summary_statistic" for e in col.semantic.evidence)
     for name in ("meaningful_revenue", "revenue_by_mean_age", "revenue_above_mean"):
         assert _operations(context, name)["SUM"].disposition == "recommended"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([{"a": 1}, {"b": 2}, {"c": 3}], id="dicts"),
+        pytest.param([[1], [2], [3]], id="lists"),
+    ],
+)
+@pytest.mark.parametrize(
+    "partition_by",
+    [
+        pytest.param("meta", id="single"),
+        pytest.param(["district", "meta"], id="composite"),
+    ],
+)
+def test_unhashable_partitions_do_not_enable_pooling(values, partition_by):
+    frame = _districts().assign(meta=pd.Series(values, dtype=object))
+    _declare_mean(frame, partition_by=partition_by)
+    assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+    _declare_mean(frame, partition_by="district")
+    assert _operations(inspect(frame), "mean_income")["WEIGHTED MEAN"].disposition == "recommended"
+
+
+def test_sparse_single_and_composite_partitions_match_dense_pooling():
+    sparse_single = _districts().assign(
+        district=pd.Series(pd.arrays.SparseArray([0.0, 1.0, 2.0], fill_value=0.0)),
+    )
+    _declare_mean(sparse_single)
+    dense_single = _districts().assign(district=[0.0, 1.0, 2.0])
+    _declare_mean(dense_single)
+    assert _operations(inspect(sparse_single), "mean_income")["WEIGHTED MEAN"].disposition == "recommended"
+    assert _operations(inspect(dense_single), "mean_income")["WEIGHTED MEAN"].disposition == "recommended"
+
+    for invalid_district in (
+        pd.Series(pd.arrays.SparseArray([0.0, 0.0, 2.0], fill_value=0.0)),
+        pd.Series(pd.arrays.SparseArray([0.0, None, 2.0])),
+    ):
+        invalid_single = _districts().assign(district=invalid_district)
+        _declare_mean(invalid_single)
+        assert "WEIGHTED MEAN" not in _operations(inspect(invalid_single), "mean_income")
+
+    index = ["r1", "r2", "r3", "r4"]
+    sparse_comp = pd.DataFrame(
+        {
+            "district": pd.Series(
+                pd.arrays.SparseArray([0.0, 0.0, 1.0, 1.0], fill_value=0.0), index=index,
+            ),
+            "age_band": ["young", "older", "young", "older"],
+            "household_count": [10, 20, 30, 40],
+            "mean_income": [10.0, 25.0, 60.0, 100.0],
+        },
+        index=index,
+    )
+    _declare_mean(sparse_comp, partition_by=["district", "age_band"])
+    dense_comp = pd.DataFrame(
+        {
+            "district": [0.0, 0.0, 1.0, 1.0],
+            "age_band": ["young", "older", "young", "older"],
+            "household_count": [10, 20, 30, 40],
+            "mean_income": [10.0, 25.0, 60.0, 100.0],
+        },
+        index=index,
+    )
+    _declare_mean(dense_comp, partition_by=["district", "age_band"])
+    assert _operations(inspect(sparse_comp), "mean_income")["WEIGHTED MEAN"].disposition == "recommended"
+    assert _operations(inspect(dense_comp), "mean_income")["WEIGHTED MEAN"].disposition == "recommended"
+
+    duplicate_comp = sparse_comp.assign(age_band=["young", "young", "young", "older"])
+    _declare_mean(duplicate_comp, partition_by=["district", "age_band"])
+    assert "WEIGHTED MEAN" not in _operations(inspect(duplicate_comp), "mean_income")

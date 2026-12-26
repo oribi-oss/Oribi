@@ -191,3 +191,252 @@ def test_ratio_abstains_when_rollup_is_unsupported(reason):
     context = inspect(frame, options=options)
     assert _ratios(context) == []
     assert all(relation.kind != "count_ratio" for relation in context.relationships)
+
+
+@pytest.mark.parametrize(
+    ("kind", "numerator", "denominator", "first_unit", "second_unit", "first_vals", "second_vals"),
+    [
+        pytest.param(
+            "count_ratio", "total_rooms", "household_count", "rooms", "household",
+            [2, 30, 6], [1, 10, 2], id="count-ratio",
+        ),
+        pytest.param(
+            "part_to_whole", "occupied", "capacity", "rooms", "rooms",
+            [2, 3, 0], [4, 5, 0], id="part-to-whole",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "unhashable_values",
+    [
+        pytest.param([{"a": 1}, {"b": 2}, {"c": 3}], id="dicts"),
+        pytest.param([[1], [2], [3]], id="lists"),
+    ],
+)
+@pytest.mark.parametrize(
+    "partition_by",
+    [
+        pytest.param("meta", id="single"),
+        pytest.param(["area_id", "meta"], id="composite"),
+    ],
+)
+def test_measure_pairs_reject_inexact_unhashable_partitions(
+    kind, numerator, denominator, first_unit, second_unit, first_vals, second_vals,
+    unhashable_values, partition_by,
+):
+    frame = pd.DataFrame({
+        "area_id": [1, 2, 3],
+        "meta": pd.Series(unhashable_values, dtype=object),
+        numerator: first_vals,
+        denominator: second_vals,
+    })
+    frame.attrs["oribi_measure_pairs"] = [
+        _declaration(kind, numerator, denominator, first_unit, second_unit, partition_by=partition_by),
+    ]
+    context = inspect(frame)
+
+    assert _ratios(context) == []
+    assert all(relation.kind != kind for relation in context.relationships)
+    assert context.get_column("meta").statistics.distinct_count == 3
+
+    control_frame = frame.copy()
+    control_frame.attrs["oribi_measure_pairs"] = [
+        _declaration(kind, numerator, denominator, first_unit, second_unit, partition_by="area_id"),
+    ]
+    control = inspect(control_frame)
+    assert any(relation.kind == kind for relation in control.relationships)
+    assert len(_ratios(control)) == (1 if kind == "count_ratio" else 0)
+
+
+@pytest.mark.parametrize(
+    "sparse_values",
+    [
+        pytest.param(pd.arrays.SparseArray([1.0, 2.0, 3.0]), id="float-nan-fill"),
+        pytest.param(pd.arrays.SparseArray([0.0, 1.0, 2.0], fill_value=0.0), id="float-zero-fill"),
+        pytest.param(pd.arrays.SparseArray([1, 2, 3]), id="int-default-fill"),
+        pytest.param(
+            pd.arrays.SparseArray(["a", "b", "c"], dtype=pd.SparseDtype(object)),
+            id="object-strings",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("kind", "numerator", "denominator", "first_unit", "second_unit", "first_vals", "second_vals"),
+    [
+        pytest.param(
+            "count_ratio", "total_rooms", "household_count", "rooms", "household",
+            [2, 30, 6], [1, 10, 2], id="count-ratio",
+        ),
+        pytest.param(
+            "part_to_whole", "occupied", "capacity", "rooms", "rooms",
+            [2, 3, 0], [4, 5, 0], id="part-to-whole",
+        ),
+    ],
+)
+def test_measure_pairs_accept_unique_sparse_single_column_partitions(
+    sparse_values, kind, numerator, denominator, first_unit, second_unit, first_vals, second_vals,
+):
+    declaration = _declaration(
+        kind, numerator, denominator, first_unit, second_unit, partition_by="area_id",
+    )
+    sparse_frame = pd.DataFrame({
+        "area_id": pd.Series(sparse_values),
+        numerator: first_vals,
+        denominator: second_vals,
+    })
+    sparse_frame.attrs["oribi_measure_pairs"] = [declaration]
+    expected_frame = sparse_frame.copy(deep=True)
+
+    dense_frame = pd.DataFrame({
+        "area_id": pd.Series(sparse_values.to_dense(), dtype=sparse_values.dtype.subtype),
+        numerator: first_vals,
+        denominator: second_vals,
+    })
+    dense_frame.attrs["oribi_measure_pairs"] = [declaration]
+
+    sparse_ctx = inspect(sparse_frame)
+    dense_ctx = inspect(dense_frame)
+
+    assert sparse_ctx.get_column("area_id").dtype == str(sparse_values.dtype)
+    sparse_relation, = [r for r in sparse_ctx.relationships if r.kind == kind]
+    dense_relation, = [r for r in dense_ctx.relationships if r.kind == kind]
+    assert sparse_relation == dense_relation
+    assert sparse_relation.evidence[0].details["grain"] == ("area_id",)
+
+    if kind == "count_ratio":
+        assert _ratios(sparse_ctx) == _ratios(dense_ctx)
+        metric, = _ratios(sparse_ctx)
+        with closing(sqlite3.connect(":memory:")) as db:
+            sparse_frame[[numerator, denominator]].to_sql("dataset", db, index=False)
+            assert db.execute(f"SELECT {metric.sql} FROM dataset").fetchone()[0] == pytest.approx(38 / 13)
+    else:
+        assert _ratios(sparse_ctx) == []
+
+    pd.testing.assert_frame_equal(sparse_frame, expected_frame)
+
+
+def test_single_column_sparse_partition_does_not_call_dataframe_duplicated(monkeypatch):
+    duplicated = pd.DataFrame.duplicated
+
+    def reject_single_sparse(df, *args, **kwargs):
+        if df.shape[1] == 1 and isinstance(df.dtypes.iloc[0], pd.SparseDtype):
+            raise AttributeError("single-column SparseDtype duplicated is unsupported")
+        return duplicated(df, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "duplicated", reject_single_sparse)
+
+    spec = _declaration("count_ratio", "total_rooms", "household_count", "rooms", "household")
+    frame = pd.DataFrame({
+        "area_id": pd.Series(pd.arrays.SparseArray([1.0, 2.0, 3.0])),
+        "total_rooms": [2, 30, 6],
+        "household_count": [1, 10, 2],
+    })
+    frame.attrs["oribi_measure_pairs"] = [spec]
+    context = inspect(frame)
+    assert any(relation.kind == "count_ratio" for relation in context.relationships)
+    metric, = _ratios(context)
+    assert metric.evidence[0].details["grain"] == ("area_id",)
+
+    duplicate_frame = pd.DataFrame({
+        "area_id": pd.Series(pd.arrays.SparseArray([1.0, 1.0, 3.0])),
+        "total_rooms": [2, 30, 6],
+        "household_count": [1, 10, 2],
+    })
+    duplicate_frame.attrs["oribi_measure_pairs"] = [spec]
+    duplicate_context = inspect(duplicate_frame)
+    assert _ratios(duplicate_context) == []
+    assert all(relation.kind != "count_ratio" for relation in duplicate_context.relationships)
+
+
+@pytest.mark.parametrize(
+    "sparse_values",
+    [
+        pytest.param(pd.arrays.SparseArray([1.0, 1.0, 3.0]), id="duplicate-float"),
+        pytest.param(pd.arrays.SparseArray([0.0, 0.0, 1.0], fill_value=0.0), id="duplicate-fill-value"),
+        pytest.param(pd.arrays.SparseArray([1.0, None, 3.0]), id="missing-float"),
+        pytest.param(
+            pd.arrays.SparseArray(["a", "a", "b"], dtype=pd.SparseDtype(object)),
+            id="duplicate-object",
+        ),
+    ],
+)
+def test_measure_pairs_reject_incomplete_or_duplicate_sparse_partitions(sparse_values):
+    frame = pd.DataFrame({
+        "area_id": pd.Series(sparse_values),
+        "total_rooms": [2, 30, 6],
+        "household_count": [1, 10, 2],
+    })
+    frame.attrs["oribi_measure_pairs"] = [
+        _declaration("count_ratio", "total_rooms", "household_count", "rooms", "household"),
+    ]
+    context = inspect(frame)
+    assert _ratios(context) == []
+    assert all(relation.kind != "count_ratio" for relation in context.relationships)
+
+
+def test_measure_pairs_handle_composite_sparse_partitions():
+    index = ["r1", "r2", "r3", "r4"]
+    sparse_area = pd.Series(
+        pd.arrays.SparseArray([0.0, 0.0, 1.0, 1.0], fill_value=0.0), index=index,
+    )
+    spec = _declaration(
+        "count_ratio", "total_rooms", "household_count", "rooms", "household",
+        partition_by=["area_id", "period"],
+    )
+    sparse_frame = pd.DataFrame(
+        {
+            "area_id": sparse_area,
+            "period": ["day", "night", "day", "night"],
+            "total_rooms": [2, 3, 4, 5],
+            "household_count": [1, 2, 3, 4],
+        },
+        index=index,
+    )
+    sparse_frame.attrs["oribi_measure_pairs"] = [spec]
+    expected_frame = sparse_frame.copy(deep=True)
+
+    dense_frame = pd.DataFrame(
+        {
+            "area_id": pd.Series([0.0, 0.0, 1.0, 1.0], index=index),
+            "period": ["day", "night", "day", "night"],
+            "total_rooms": [2, 3, 4, 5],
+            "household_count": [1, 2, 3, 4],
+        },
+        index=index,
+    )
+    dense_frame.attrs["oribi_measure_pairs"] = [spec]
+
+    sparse_ctx = inspect(sparse_frame)
+    dense_ctx = inspect(dense_frame)
+    assert _ratios(sparse_ctx) == _ratios(dense_ctx)
+    assert len(_ratios(sparse_ctx)) == 1
+    assert _ratios(sparse_ctx)[0].evidence[0].details["grain"] == ("area_id", "period")
+    pd.testing.assert_frame_equal(sparse_frame, expected_frame)
+
+    for invalid_period in (["day", "day", "day", "night"], ["day", "night", "day", None]):
+        invalid_frame = sparse_frame.assign(period=invalid_period)
+        invalid_frame.attrs["oribi_measure_pairs"] = [spec]
+        invalid_ctx = inspect(invalid_frame)
+        assert _ratios(invalid_ctx) == []
+        assert all(relation.kind != "count_ratio" for relation in invalid_ctx.relationships)
+
+
+@pytest.mark.parametrize("partition_by", [["area_id", "region"], ["region", "area_id"]])
+@pytest.mark.parametrize(("area_ids", "is_unique"), [([0, 1, 0, 1], True), ([0, 1, 0, 0], False)])
+def test_mixed_sparse_partition_ignores_non_unique_input_index(partition_by, area_ids, is_unique):
+    frame = pd.DataFrame(
+        {
+            "area_id": pd.arrays.SparseArray(area_ids, fill_value=0),
+            "region": ["east", "east", "west", "west"],
+            "total_rooms": [2, 3, 4, 5],
+            "household_count": [1, 2, 3, 4],
+        },
+        index=[9, 3, 9, 2],
+    )
+    frame.attrs["oribi_measure_pairs"] = [
+        _declaration(
+            "count_ratio", "total_rooms", "household_count", "rooms", "household",
+            partition_by=partition_by,
+        ),
+    ]
+    assert len(_ratios(inspect(frame))) == int(is_unique)
