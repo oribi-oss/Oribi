@@ -951,6 +951,18 @@ def test_compact_context_renders_empty_column_name_in_single_grain():
     assert json.loads(context.to_json()) == exported
 
 
+@pytest.mark.parametrize("name", ["", " \t\n "], ids=["empty", "whitespace"])
+def test_compact_context_preserves_custom_grain_label_for_blank_column_name(name):
+    context = inspect(pd.DataFrame({name: ["a", "b", "c", "d"]}))
+    assert context.grain is not None
+    assert context.grain.columns == (name,)
+
+    grain = replace(context.grain, label="  Order\nline\t ")
+    rendered = replace(context, grain=grain).to_context()
+
+    assert f"GRAIN\nOrder line · candidate observation grain · {grain.confidence:.0%} confidence" in rendered
+
+
 def test_composite_empty_column_grain_renders_consistently_across_text_outputs():
     context = inspect(pd.DataFrame({
         "": ["a", "a", "b", "b"],
