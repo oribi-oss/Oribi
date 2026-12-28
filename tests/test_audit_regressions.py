@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -486,6 +487,17 @@ def test_nested_multiindex_labels_preserve_large_integers_with_missing_codes(wra
     assert profile is not None
     assert profile.unique_count == 2
     assert profile.duplicate_count == 1
+
+
+def test_series_index_labels_compare_independent_decimal_nans_by_value():
+    values = [Decimal("NaN"), Decimal("NaN"), Decimal("1"), np.nan, pd.NaT, None]
+    index = _object_index([pd.Series([1, value], dtype=object) for value in values])
+    profile = inspect(pd.DataFrame({"x": range(len(index))}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 5
+    assert profile.duplicate_count == 1
+    assert profile.missing_count == 0
 
 
 def test_custom_ambiguous_equality_index_labels_are_profiled():

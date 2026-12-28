@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from numbers import Integral
 from typing import Any, cast
 
@@ -171,6 +172,8 @@ def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
         return ("ndarray_raw", value.shape, value.dtype.name, value.tobytes(order="C"))
     if isinstance(value, (np.datetime64, np.timedelta64)) and bool(np.isnat(value)):
         return ("nat", type(value).__name__, value.dtype.name)
+    if isinstance(value, Decimal) and value.is_nan():
+        return ("decimal_nan",)
     if isinstance(value, (float, np.floating)):
         if bool(np.isnan(value)):
             return ("nan",)
