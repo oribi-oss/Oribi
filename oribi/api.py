@@ -220,6 +220,15 @@ def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
                     _index_label_key(value.index, active),
                     tuple(_index_label_key(item, active) for item in value),
                 )
+            if isinstance(value, pd.MultiIndex):
+                # Iteration can round large integers to floats when a level has
+                # missing codes. Scalar access preserves the observed labels.
+                return (
+                    "multiindex",
+                    tuple(level.dtype for level in value.levels),
+                    tuple(_index_label_key(name, active) for name in value.names),
+                    tuple(_index_label_key(value[i], active) for i in range(len(value))),
+                )
             if isinstance(value, pd.Index):
                 return (
                     "index",

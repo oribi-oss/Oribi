@@ -469,6 +469,25 @@ def test_categorical_index_labels_preserve_dtype_semantics(wrap):
     assert profile.duplicate_count == 1
 
 
+@pytest.mark.parametrize("wrap", [
+    lambda index: index,
+    lambda index: pd.Series([1, 2], index=index),
+], ids=["multiindex", "series"])
+def test_nested_multiindex_labels_preserve_large_integers_with_missing_codes(wrap):
+    low, high = 2**53, 2**53 + 1
+    index = _object_index([
+        wrap(pd.MultiIndex(levels=[[low, high]], codes=[[0, -1]])),
+        wrap(pd.MultiIndex(levels=[[low, high]], codes=[[1, -1]])),
+        # Same observations as the first label with different level storage.
+        wrap(pd.MultiIndex(levels=[[high, low, 0]], codes=[[1, -1]])),
+    ])
+    profile = inspect(pd.DataFrame({"x": [1, 2, 3]}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 2
+    assert profile.duplicate_count == 1
+
+
 def test_custom_ambiguous_equality_index_labels_are_profiled():
     class UnhashableArrayEq:
         __hash__ = None
