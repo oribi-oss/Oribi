@@ -83,8 +83,9 @@ def _needs_index_label_key(value: Any) -> bool:
     """Detect labels whose equality can produce an array instead of a boolean."""
     if pd.api.types.is_scalar(value):
         return False
-    # Lists and mappings may hide arrays, including inside a reference cycle.
-    if isinstance(value, (np.ndarray, list, Mapping)):
+    # Avoid an elementwise self-comparison for known array types. Lists and
+    # mappings may hide arrays, including inside a reference cycle.
+    if isinstance(value, (np.ndarray, list, Mapping, pd.Series, pd.DataFrame, pd.Index, pd.api.extensions.ExtensionArray)):
         return True
     if isinstance(value, (tuple, set, frozenset)):
         return any(_needs_index_label_key(item) for item in value)
@@ -93,6 +94,30 @@ def _needs_index_label_key(value: Any) -> bool:
         return not isinstance(value == value, (bool, np.bool_))
     except (TypeError, ValueError):
         return True
+
+
+def _pandas_label_data(value: pd.Series | pd.Index, active: set[int]) -> tuple[Any, Any]:
+    """Key a pandas vector without repeating its axes or expanding a RangeIndex."""
+    # Keep the dtype itself because the categorical display name omits ordering.
+    dtype = value.dtype
+    if isinstance(value, pd.RangeIndex):
+        return dtype, range(value.start, value.stop, value.step)
+    if isinstance(dtype, np.dtype) and dtype.kind in "biufcMm":
+        if isinstance(value, pd.Index) and dtype.kind == "i":
+            # An equivalent materialized index needs the same key. Compute the
+            # step with Python integers and verify every item in the sequence.
+            start = int(value[0]) if len(value) else 0
+            step = int(value[1]) - start if len(value) > 1 else 1
+            if step:
+                candidate = range(start, start + step * len(value), step)
+                if all(a == b for a, b in zip(value, candidate, strict=True)):
+                    return dtype, candidate
+        array = value.to_numpy(copy=False)
+        if dtype.kind in "iu":
+            return dtype, array.tobytes()
+        return dtype, _index_label_key(array, active)
+    # Nullable integer data can lose precision when converted to NumPy.
+    return dtype, tuple(_index_label_key(item, active) for item in value)
 
 
 def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
@@ -212,16 +237,14 @@ def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
                     "dataframe",
                     _index_label_key(value.index, active),
                     _index_label_key(value.columns, active),
-                    tuple(_index_label_key(value.iloc[:, i], active) for i in range(value.shape[1])),
+                    tuple(_pandas_label_data(value.iloc[:, i], active) for i in range(value.shape[1])),
                 )
-            # Keep the dtype itself: str(CategoricalDtype) omits categories and ordering.
             if isinstance(value, pd.Series):
                 return (
                     "series",
-                    value.dtype,
                     _index_label_key(value.name, active),
                     _index_label_key(value.index, active),
-                    tuple(_index_label_key(item, active) for item in value),
+                    _pandas_label_data(value, active),
                 )
             if isinstance(value, pd.MultiIndex):
                 # Iteration can round large integers to floats when a level has
@@ -235,9 +258,8 @@ def _index_label_key(value: Any, active: set[int] | None = None) -> Any:
             if isinstance(value, pd.Index):
                 return (
                     "index",
-                    value.dtype,
                     tuple(_index_label_key(name, active) for name in value.names),
-                    tuple(_index_label_key(item, active) for item in value),
+                    _pandas_label_data(value, active),
                 )
             if isinstance(value, pd.api.extensions.ExtensionArray):
                 return ("extension_array", value.dtype, tuple(_index_label_key(item, active) for item in value))

@@ -500,6 +500,40 @@ def test_series_index_labels_compare_independent_decimal_nans_by_value():
     assert profile.missing_count == 0
 
 
+def test_series_labels_compare_range_and_materialized_indexes_without_expanding_range(monkeypatch):
+    compact = pd.Series(range(5), index=pd.RangeIndex(10, 0, -2))
+    equal = compact.set_axis([10, 8, 6, 4, 2])
+    changed = compact.set_axis([10, 8, 7, 4, 2])
+    index = _object_index([compact, equal, changed])
+    original_iter = pd.RangeIndex.__iter__
+
+    def check_iteration(self):
+        assert self is not compact.index
+        return original_iter(self)
+
+    monkeypatch.setattr(pd.RangeIndex, "__iter__", check_iteration)
+    profile = inspect(pd.DataFrame({"x": [1, 2, 3]}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 2
+    assert profile.duplicate_count == 1
+
+
+def test_dataframe_labels_keep_numeric_equality_and_nullable_integer_precision():
+    def label(zero, integer):
+        return pd.DataFrame({
+            "amount": [zero, float("nan")],
+            "id": pd.array([integer, pd.NA], dtype="Int64"),
+        })
+
+    index = _object_index([label(0.0, 2**53), label(-0.0, 2**53), label(0.0, 2**53 + 1)])
+    profile = inspect(pd.DataFrame({"x": [1, 2, 3]}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 2
+    assert profile.duplicate_count == 1
+
+
 def test_custom_ambiguous_equality_index_labels_are_profiled():
     class UnhashableArrayEq:
         __hash__ = None
