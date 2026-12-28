@@ -445,6 +445,30 @@ def test_series_valued_index_labels_compare_values_index_name_and_dtype():
     assert profile.duplicate_count == 1
 
 
+@pytest.mark.parametrize("wrap", [
+    pd.Series,
+    lambda values: pd.DataFrame({"x": values}),
+    pd.CategoricalIndex,
+    lambda values: values,
+], ids=["series", "dataframe", "index", "categorical"])
+def test_categorical_index_labels_preserve_dtype_semantics(wrap):
+    def label(categories, ordered):
+        return wrap(pd.Categorical(["x", "y"], categories=categories, ordered=ordered))
+
+    index = _object_index([
+        label(["x", "y"], True),
+        label(["y", "x"], True),
+        label(["x", "y"], False),
+        label(["y", "x"], False),  # Unordered category permutations are equivalent.
+        label(["x", "y", "z"], False),
+    ])
+    profile = inspect(pd.DataFrame({"x": range(len(index))}, index=index)).profile.index
+
+    assert profile is not None
+    assert profile.unique_count == 4
+    assert profile.duplicate_count == 1
+
+
 def test_custom_ambiguous_equality_index_labels_are_profiled():
     class UnhashableArrayEq:
         __hash__ = None
