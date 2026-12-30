@@ -1913,7 +1913,8 @@ def test_structured_exports_stringify_dataclass_types_in_object_cells(sample, ex
     default_export = context.to_dict()
     default_json = context.to_json()
     assert default_export["columns"][0]["statistics"]["top_values"] == []
-    assert default_export["columns"][0]["categories"]["values"] == []
+    # Arbitrary Python objects have unknown semantics and no category context.
+    assert default_export["columns"][0]["categories"] is None
     assert json.loads(default_json) == default_export
     assert "_RequiredTag" not in default_json
     assert "_DefaultTag" not in default_json
@@ -1922,7 +1923,7 @@ def test_structured_exports_stringify_dataclass_types_in_object_cells(sample, ex
 
     opt_in_export = context.to_dict(include_values=True)
     assert opt_in_export["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
-    assert opt_in_export["columns"][0]["categories"]["values"] == [[expected, 1]]
+    assert opt_in_export["columns"][0]["categories"] is None
     assert json.loads(context.to_json(include_values=True)) == opt_in_export
 
 
@@ -1939,8 +1940,14 @@ def test_structured_exports_still_expand_dataclass_instances():
     assert cell_context.to_dict()["columns"][0]["statistics"]["top_values"] == []
     cell_opt_in = cell_context.to_dict(include_values=True)
     assert cell_opt_in["columns"][0]["statistics"]["top_values"] == [[{"key": 7}, 1]]
-    assert cell_opt_in["columns"][0]["categories"]["values"] == [[{"key": 7}, 1]]
+    assert cell_opt_in["columns"][0]["categories"] is None
     assert json.loads(cell_context.to_json(include_values=True)) == cell_opt_in
+
+    categorical = inspect(pd.DataFrame({"kind": pd.Categorical([instance])}))
+    assert categorical.to_dict()["columns"][0]["categories"]["values"] == []
+    categorical_export = categorical.to_dict(include_values=True)
+    assert categorical_export["columns"][0]["categories"]["values"] == [[{"key": 7}, 1]]
+    assert json.loads(categorical.to_json(include_values=True)) == categorical_export
 
     envelope = _TagEnvelope(label="self", tag_type=_TagEnvelope)
     envelope_context = inspect(pd.DataFrame({"kind": [envelope]}))
