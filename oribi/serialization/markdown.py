@@ -6,10 +6,10 @@ from typing import Any
 from .aggregations import aggregation_conditions
 from .cardinality import format_uniqueness_ratio
 from .categories import format_categories
+from .lines import one_line
 from .semantic_type import describe_semantic_type
 
 _MARKDOWN_SPECIALS = re.compile(r"[\\`*\[\]<>~|&]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])")
-_LINE_BREAKS = re.compile(r"\s*[\r\n]+\s*")
 
 
 def _md(value: Any) -> str:
@@ -20,7 +20,7 @@ def _md(value: Any) -> str:
     change the formatting around it. Underscores between letters or digits
     (``order_id``) are left alone because they never create emphasis.
     """
-    text = _LINE_BREAKS.sub(" ", str(value))
+    text = one_line(value)
     text = _MARKDOWN_SPECIALS.sub(lambda match: "\\" + match.group(0), text)
     return "\\" + text if text.startswith("#") else text
 
