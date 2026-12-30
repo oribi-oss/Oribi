@@ -1459,3 +1459,189 @@ def test_sparse_object_integers_beyond_numpy_range_keep_exact_bounds_and_spread(
         expected.median,
         dict(expected.quantiles),
     )
+
+
+def test_mixed_object_numeric_overflowing_negative_integer_preserves_counts_warnings_and_metric_caveats():
+    huge_negative = -(10**400)
+    frame = pd.DataFrame({"amount": pd.Series([1.5, 2.5, huge_negative], dtype=object)})
+
+    context = inspect(frame)
+    column = context.get_column("amount")
+    stats = column.statistics
+
+    assert column.logical_type == "numeric"
+    assert column.semantic.role == "measure"
+    assert stats.missing_count == 0
+    assert stats.distinct_count == 3
+    assert stats.minimum == pytest.approx(1.5)
+    assert stats.maximum == pytest.approx(2.5)
+    assert stats.mean == pytest.approx(2.0)
+    assert stats.median == pytest.approx(2.0)
+    assert stats.zero_count == 0
+    assert stats.negative_count == 1
+    assert dict(stats.top_values) == {1.5: 1, 2.5: 1, huge_negative: 1}
+    assert frame["amount"].iloc[2] == huge_negative
+
+    non_finite_warning = next(w for w in column.warnings if w.code == "non_finite_measure_values")
+    assert non_finite_warning in context.warnings
+    assert non_finite_warning.evidence[0].details["non_finite_count"] == 1
+
+    negative_warning = next(w for w in column.warnings if w.code == "negative_measure_values")
+    assert negative_warning in context.warnings
+    assert negative_warning.evidence[0].details["negative_count"] == 1
+    assert any(e.code == "negative_numeric_values" for e in column.semantic.evidence)
+
+    total = next(m for m in context.metrics if m.name == "total_amount")
+    assert any("non-finite values" in caveat for caveat in total.caveats)
+    assert any("negative values" in caveat for caveat in total.caveats)
+    # Only two values contributed, so the default export withholds the mean.
+    assert json.loads(context.to_json())["columns"][0]["statistics"]["mean"] is None
+    exported = json.loads(context.to_json(include_values=True))["columns"][0]["statistics"]
+    assert [huge_negative, 1] in exported["top_values"]
+    assert context.to_markdown() and context.to_context()
+
+
+def test_mixed_object_numeric_overflowing_integers_combine_with_infinities_nulls_and_ratios():
+    positive_only = inspect(
+        pd.DataFrame({"amount": pd.Series([1.5, 2.5, 10**400], dtype=object)})
+    ).get_column("amount")
+    assert positive_only.statistics.zero_count == 0
+    assert positive_only.statistics.negative_count == 0
+    positive_non_finite = next(
+        w for w in positive_only.warnings if w.code == "non_finite_measure_values"
+    )
+    assert positive_non_finite.evidence[0].details["non_finite_count"] == 1
+    assert all(w.code != "negative_measure_values" for w in positive_only.warnings)
+
+    combined = inspect(
+        pd.DataFrame(
+            {
+                "amount": pd.Series(
+                    [1.5, 2.5, 0, None, float("-inf"), -(10**400), 10**400], dtype=object
+                )
+            }
+        )
+    ).get_column("amount")
+    assert combined.statistics.missing_count == 1
+    assert combined.statistics.distinct_count == 6
+    assert combined.cardinality.unique_count == combined.cardinality.observed_count == 6
+    assert dict(combined.statistics.top_values) == {
+        1.5: 1, 2.5: 1, 0: 1, float("-inf"): 1, -(10**400): 1, 10**400: 1,
+    }
+    assert combined.statistics.minimum == pytest.approx(0.0)
+    assert combined.statistics.maximum == pytest.approx(2.5)
+    assert combined.statistics.zero_count == 1
+    assert combined.statistics.negative_count == 2
+    combined_non_finite = next(
+        w for w in combined.warnings if w.code == "non_finite_measure_values"
+    )
+    assert combined_non_finite.evidence[0].details["non_finite_count"] == 3
+    combined_negative = next(
+        w for w in combined.warnings if w.code == "negative_measure_values"
+    )
+    assert combined_negative.evidence[0].details["negative_count"] == 2
+
+    all_non_finite = inspect(
+        pd.DataFrame({"amount": pd.Series([float("inf"), -(10**400)], dtype=object)})
+    ).get_column("amount")
+    assert all_non_finite.statistics.missing_count == 0
+    assert all_non_finite.statistics.minimum is None
+    assert all_non_finite.statistics.maximum is None
+    assert all_non_finite.statistics.mean is None
+    assert all_non_finite.statistics.zero_count == 0
+    assert all_non_finite.statistics.negative_count == 1
+    all_nf_warning = next(
+        w for w in all_non_finite.warnings if w.code == "non_finite_measure_values"
+    )
+    assert all_nf_warning.evidence[0].details["non_finite_count"] == 2
+    assert any(w.code == "negative_measure_values" for w in all_non_finite.warnings)
+
+    dense = pd.Series([1.5, 2.5, -(10**400), None], dtype=object)
+    sparse = pd.Series(pd.arrays.SparseArray(dense))
+    assert isinstance(sparse.dtype, pd.SparseDtype)
+    sparse_col = inspect(pd.DataFrame({"amount": sparse})).get_column("amount")
+    dense_col = inspect(pd.DataFrame({"amount": dense})).get_column("amount")
+    assert sparse_col.statistics.missing_count == dense_col.statistics.missing_count == 1
+    assert sparse_col.statistics.negative_count == dense_col.statistics.negative_count == 1
+    assert sparse_col.statistics.top_values == dense_col.statistics.top_values
+    assert {w.code for w in sparse_col.warnings} == {w.code for w in dense_col.warnings}
+
+    finite_ratio_ctx = inspect(
+        pd.DataFrame(
+            {"revenue": pd.Series([10.0, 20.0, 30.0], dtype=object), "profit": [2.0, 4.0, 6.0]}
+        )
+    )
+    assert any(m.name == "profit_margin" for m in finite_ratio_ctx.metrics)
+
+    overflow_ratio_ctx = inspect(
+        pd.DataFrame(
+            {
+                "revenue": pd.Series([10.0, 20.0, -(10**400)], dtype=object),
+                "profit": [2.0, 4.0, 6.0],
+            }
+        )
+    )
+    assert all(m.name != "profit_margin" for m in overflow_ratio_ctx.metrics)
+
+
+def test_mixed_object_numeric_overflow_compatibility_controls():
+    representable = inspect(
+        pd.DataFrame({"amount": pd.Series([1.5, 2.5, -(10**308)], dtype=object)})
+    ).get_column("amount")
+    assert representable.statistics.minimum == pytest.approx(-1e308)
+    assert representable.statistics.maximum == pytest.approx(2.5)
+    assert representable.statistics.negative_count == 1
+    assert all(w.code != "non_finite_measure_values" for w in representable.warnings)
+    assert any(w.code == "negative_measure_values" for w in representable.warnings)
+
+    inf_col = inspect(
+        pd.DataFrame({"amount": pd.Series([1.5, 2.5, float("-inf")], dtype=object)})
+    ).get_column("amount")
+    overflow_col = inspect(
+        pd.DataFrame({"amount": pd.Series([1.5, 2.5, -(10**400)], dtype=object)})
+    ).get_column("amount")
+    assert overflow_col.statistics.minimum == inf_col.statistics.minimum
+    assert overflow_col.statistics.maximum == inf_col.statistics.maximum
+    assert overflow_col.statistics.mean == inf_col.statistics.mean
+    assert overflow_col.statistics.median == inf_col.statistics.median
+    assert overflow_col.statistics.standard_deviation == inf_col.statistics.standard_deviation
+    assert overflow_col.statistics.zero_count == inf_col.statistics.zero_count == 0
+    assert overflow_col.statistics.negative_count == inf_col.statistics.negative_count == 1
+    assert {w.code for w in overflow_col.warnings} == {w.code for w in inf_col.warnings} == {
+        "non_finite_measure_values",
+        "negative_measure_values",
+    }
+
+    missing_col = inspect(
+        pd.DataFrame({"amount": pd.Series([1.5, 2.5, None], dtype=object)})
+    ).get_column("amount")
+    assert missing_col.statistics.missing_count == 1
+    assert missing_col.statistics.negative_count == 0
+    assert all(
+        w.code not in {"non_finite_measure_values", "negative_measure_values"}
+        for w in missing_col.warnings
+    )
+
+    pure_int_col = inspect(
+        pd.DataFrame({"amount": pd.Series([1, 2, -(10**400)], dtype=object)})
+    ).get_column("amount")
+    assert pure_int_col.statistics.minimum == -(10**400)
+    assert type(pure_int_col.statistics.minimum) is int
+    assert pure_int_col.statistics.maximum == 2
+    assert pure_int_col.statistics.negative_count == 1
+    assert all(w.code != "non_finite_measure_values" for w in pure_int_col.warnings)
+    assert any(w.code == "negative_measure_values" for w in pure_int_col.warnings)
+
+    decimal_col = inspect(
+        pd.DataFrame(
+            {"amount": pd.Series([Decimal("1.5"), Decimal("2.5"), -(10**400)], dtype=object)}
+        )
+    ).get_column("amount")
+    assert decimal_col.statistics.minimum == pytest.approx(1.5)
+    assert decimal_col.statistics.maximum == pytest.approx(2.5)
+    assert decimal_col.statistics.negative_count == 1
+    assert (-(10**400), 1) in decimal_col.statistics.top_values
+    assert {w.code for w in decimal_col.warnings} == {
+        "non_finite_measure_values",
+        "negative_measure_values",
+    }

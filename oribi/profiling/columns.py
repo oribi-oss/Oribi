@@ -394,13 +394,18 @@ def _exact_integer_statistics(integers: list[int], include_quantiles: bool) -> d
     return values
 
 
-def _integer_counts(integers: list[int]) -> pd.Series:
-    """Count Python integers under an object index, in order of first appearance.
+def _integer_exceeds_float64(value: Any) -> bool:
+    """Compare Python integers directly, without converting them to float."""
+    return isinstance(value, int) and not -float_info.max <= value <= float_info.max
+
+
+def _object_counts(values: Iterable[Any]) -> pd.Series:
+    """Count object values under an object index, in order of first appearance.
 
     ``Series.value_counts`` builds its index by inference, and older pandas
     raises ``OverflowError`` there for an integer beyond the float64 range.
     """
-    counts = Counter(integers)
+    counts = Counter(values)
     return pd.Series(list(counts.values()), index=pd.Index(list(counts), dtype=object), dtype="int64")
 
 
@@ -476,6 +481,10 @@ def profile_column(
         decimals = [value for value in original if math.isfinite(value)]
         obs.finite_count = len(decimals)
         non_finite_count = len(non_null) - obs.finite_count
+        if non_finite_count and obs.fallback_counts is None and any(
+            _integer_exceeds_float64(value) for value in non_null
+        ):
+            obs.fallback_counts = (_object_counts(non_null), True)
         contributor_count = obs.finite_count
         if decimals:
             values, has_fractional_values = _decimal_statistics(decimals, include_quantiles)
@@ -498,13 +507,27 @@ def profile_column(
         if obs.fallback_counts is None:
             # Top values and cardinality read these counts in place of
             # value_counts(), which older pandas cannot index for such integers.
-            obs.fallback_counts = (_integer_counts(integers), True)
+            obs.fallback_counts = (_object_counts(integers), True)
     elif obs.logical_type == "numeric" and len(non_null):
         numeric_series = (
             cast(Any, non_null).sparse.to_dense()
             if isinstance(non_null.dtype, pd.SparseDtype)
             else non_null
         )
+        if numeric_series.dtype == object and obs.is_float:
+            # Even errors="coerce" can raise on an oversized Python int. Use
+            # signed infinities only for reductions, keeping the original keys.
+            adjusted = None
+            for position, value in enumerate(numeric_series):
+                if not _integer_exceeds_float64(value):
+                    continue
+                if adjusted is None:
+                    adjusted = numeric_series.to_numpy(copy=True)
+                adjusted[position] = -math.inf if value < 0 else math.inf
+            if adjusted is not None:
+                if obs.fallback_counts is None:
+                    obs.fallback_counts = (_object_counts(numeric_series), True)
+                numeric_series = pd.Series(adjusted, index=numeric_series.index, dtype=object)
         numeric = pd.to_numeric(numeric_series, errors="coerce").dropna()
         if len(numeric):
             def finite_or_none(value: Any) -> float | None:
