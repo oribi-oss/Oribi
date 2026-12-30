@@ -477,6 +477,151 @@ def test_only_degree_suffixes_after_coordinate_names_qualify():
 
 @pytest.mark.parametrize(
     "name",
+    ["delta_lat", "diff_lon", "error_latitude", "offset_lon_deg", "residual_lat", "std_lon", "speed_latitude"],
+)
+def test_qualified_coordinate_names_are_not_treated_as_positions(name):
+    frame = pd.DataFrame({
+        name: [-1.5, -0.5, 0.75, 1.25],
+        "latitude": [-33.86, 12.5, 48.85, -12.04],
+    })
+    frame.attrs["oribi_measure_additivity"] = {name: "additive"}
+    context = inspect(frame)
+    column = context.get_column(name)
+    ops = {rec.operation: rec for rec in column.recommendations}
+    assert column.semantic.role == "measure"
+    assert column.semantic.semantic_type is None
+    assert column.additivity == "additive"
+    assert ops["SUM"].disposition == "recommended"
+    assert ops["MEAN"].disposition == "recommended"
+    assert all(e.code != "name_coordinate_hint" for rec in column.recommendations for e in rec.evidence)
+    assert "antimeridian" not in ops["MEAN"].rationale
+    assert any(w.code == "negative_measure_values" for w in column.warnings)
+    assert any(metric.kind == "measure_total" and metric.columns == (name,) for metric in context.metrics)
+
+    control = context.get_column("latitude")
+    control_ops = {rec.operation: rec for rec in control.recommendations}
+    assert control.additivity == "non_additive"
+    assert control_ops["SUM"].disposition == "not_applicable"
+    assert any(e.code == "name_coordinate_hint" for e in control_ops["MEAN"].evidence)
+    assert all(w.code != "negative_measure_values" for w in control.warnings)
+    assert all("latitude" not in metric.columns for metric in context.metrics)
+
+
+def test_qualified_coordinate_without_additivity_declaration_stays_uncertain_and_signed():
+    context = inspect(pd.DataFrame({"delta_lat": [-1.5, -0.5, 0.75, 1.25]}))
+    column = context.get_column("delta_lat")
+    ops = {rec.operation: rec for rec in column.recommendations}
+    assert column.semantic.role == "measure"
+    assert column.semantic.semantic_type is None
+    assert column.additivity == "uncertain"
+    assert ops["SUM"].disposition == "caution"
+    assert ops["MEAN"].disposition == "caution"
+    assert all(e.code != "name_coordinate_hint" for rec in column.recommendations for e in rec.evidence)
+    assert "antimeridian" not in ops["MEAN"].rationale
+    assert any(w.code == "negative_measure_values" for w in column.warnings)
+    assert all("delta_lat" not in metric.columns for metric in context.metrics)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "avg_lat", "average_lon", "mean_latitude", "medianLat", "min_lng", "minimum_latitude",
+        "max_longitude", "maximum_lon_deg", "station_avg_lat", "p95_lat", "95th_percentile_lon",
+    ],
+)
+def test_summaries_of_coordinates_have_no_negative_warning(name):
+    context = inspect(pd.DataFrame({"site": list("abcd"), name: [-33.86, 12.5, 48.85, -12.04]}))
+    column = context.get_column(name)
+    assert column.semantic.role == "measure"
+    assert column.additivity == "non_additive"
+    assert all(w.code != "negative_measure_values" for w in column.warnings)
+    assert all(name not in metric.columns for metric in context.metrics)
+
+
+@pytest.mark.parametrize("name", ["avg_delta_lat", "mean_error_lon", "max_speed_latitude", "avg_rate_lat"])
+def test_summaries_of_qualified_coordinates_keep_negative_warning(name):
+    column = inspect(pd.DataFrame({name: [-1.5, -0.5, 0.75, 1.25]})).get_column(name)
+    assert column.semantic.role == "measure"
+    assert any(w.code == "negative_measure_values" for w in column.warnings)
+
+
+def test_declared_opaque_coordinates_get_coordinate_guidance_without_negative_warning():
+    frame = pd.DataFrame({
+        "y": [-33.86, 12.5, 48.85, -12.04],
+        "x": [-122.42, 151.21, 2.35, -77.04],
+        "adjustment_amount": [-15.0, 20.0, 35.0, -5.0],
+    })
+    frame.attrs["oribi_semantic_types"] = {"y": "latitude", "x": "longitude"}
+    context = inspect(frame)
+    for name, expected_type in (("y", "latitude"), ("x", "longitude")):
+        column = context.get_column(name)
+        ops = {rec.operation: rec for rec in column.recommendations}
+        assert column.semantic.role == "measure"
+        assert column.semantic.semantic_type == expected_type
+        assert column.additivity == "non_additive"
+        assert ops["SUM"].disposition == "not_applicable"
+        assert "no spatial meaning" in ops["SUM"].rationale
+        assert ops["MEAN"].disposition == "caution"
+        assert "antimeridian" in ops["MEAN"].rationale
+        evidence_codes = {e.code for e in ops["MEAN"].evidence}
+        assert {"semantic_type_declared", "semantic_type_axis_range"} <= evidence_codes
+        assert "name_coordinate_hint" not in evidence_codes
+        assert all(w.code != "negative_measure_values" for w in column.warnings)
+        assert all(name not in metric.columns for metric in context.metrics)
+
+    control = context.get_column("adjustment_amount")
+    assert any(w.code == "negative_measure_values" for w in control.warnings)
+    assert any(metric.kind == "measure_total" and metric.columns == ("adjustment_amount",) for metric in context.metrics)
+
+    exported = {col["name"]: col for col in context.to_dict()["columns"]}
+    for name in ("y", "x"):
+        assert exported[name]["additivity"] == "non_additive"
+        assert all(w["code"] != "negative_measure_values" for w in exported[name]["warnings"])
+    for rendered in (context.to_markdown(), context.to_context()):
+        assert "Inappropriate aggregations: SUM" in rendered
+        assert "unreliable across the antimeridian" in rendered
+
+
+def test_declared_latitude_takes_precedence_over_rate_name():
+    frame = pd.DataFrame({"rate_lat": [-33.86, 12.5, 48.85, -12.04]})
+    control = inspect(frame).get_column("rate_lat")
+    rate_mean = next(rec for rec in control.recommendations if rec.operation == "MEAN")
+    assert control.semantic.semantic_type is None
+    assert "denominators" in rate_mean.rationale
+    assert any(e.code == "name_non_additive_hint" for e in rate_mean.evidence)
+    assert any(w.code == "negative_measure_values" for w in control.warnings)
+
+    frame.attrs["oribi_semantic_types"] = {"rate_lat": "latitude"}
+    column = inspect(frame).get_column("rate_lat")
+    ops = {rec.operation: rec for rec in column.recommendations}
+    assert column.semantic.semantic_type == "latitude"
+    assert column.additivity == "non_additive"
+    assert ops["SUM"].disposition == "not_applicable"
+    assert "no spatial meaning" in ops["SUM"].rationale
+    assert "antimeridian" in ops["MEAN"].rationale
+    assert "denominators" not in ops["MEAN"].rationale
+    evidence_codes = {e.code for e in ops["MEAN"].evidence}
+    assert {"semantic_type_declared", "semantic_type_axis_range"} <= evidence_codes
+    assert "name_non_additive_hint" not in evidence_codes
+    assert all(w.code != "negative_measure_values" for w in column.warnings)
+
+
+def test_rejected_opaque_coordinate_declaration_keeps_negative_warning():
+    frame = pd.DataFrame({"y": [-95.0, 12.5, 48.85, -12.04]})
+    frame.attrs["oribi_semantic_types"] = {"y": "latitude"}
+    context = inspect(frame)
+    column = context.get_column("y")
+    ops = {rec.operation: rec for rec in column.recommendations}
+    assert column.semantic.semantic_type is None
+    assert column.additivity == "uncertain"
+    assert ops["SUM"].disposition == "caution"
+    assert ops["MEAN"].disposition == "caution"
+    assert "antimeridian" not in ops["MEAN"].rationale
+    assert any(w.code == "negative_measure_values" for w in column.warnings)
+
+
+@pytest.mark.parametrize(
+    "name",
     [
         "Temperature(°C)",
         "Dew point temperature(°C)",
@@ -634,3 +779,17 @@ def test_finite_measure_with_nulls_has_no_non_finite_caveat():
     assert column.statistics.missing_count == 1
     assert all(w.code != "non_finite_measure_values" for w in context.warnings)
     assert all("non-finite" not in caveat for caveat in metric.caveats)
+
+
+@pytest.mark.parametrize("name", ["max_mean_lat", "station_min_lat", "tripMinLon", "bbox_min_lon", "se_lat", "n_lat"])
+def test_position_names_keep_coordinate_guidance(name):
+    frame = pd.DataFrame({name: [-33.86, 12.5, 48.85, -12.04]})
+    frame.attrs["oribi_measure_additivity"] = {name: "additive"}
+    context = inspect(frame)
+    column = context.get_column(name)
+    ops = {rec.operation: rec for rec in column.recommendations}
+    assert column.additivity == "non_additive"
+    assert ops["SUM"].disposition == "not_applicable"
+    assert any(e.code == "name_coordinate_hint" for e in ops["MEAN"].evidence)
+    assert all(w.code != "negative_measure_values" for w in column.warnings)
+    assert all(name not in metric.columns for metric in context.metrics)

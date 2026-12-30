@@ -4,6 +4,7 @@ from typing import TypeGuard
 
 from ..models.evidence import Evidence, MeasureAdditivity, Recommendation, SemanticContext, Warning
 from ..models.profile import StatisticsContext
+from .numeric_semantic import has_coordinate_position_name
 from .semantic import column_name_words, has_running_total_name
 
 _FLOW_TOKENS = {
@@ -23,11 +24,6 @@ _NON_ADDITIVE_TOKENS = {
     "proportion", "proportions", "rate", "rates", "ratio", "ratios", "roi", "share", "shares",
 }
 _NON_ADDITIVE_TOKEN_PAIRS = {("unit", "price"), ("unit", "cost")}
-# Signed geographic axes: negative values are expected (southern/western
-# hemispheres), and sums or component-wise means of positions carry no
-# spatial meaning.
-_COORDINATE_AXIS_TOKENS = {"latitude", "longitude", "lat", "lon", "lng"}
-_COORDINATE_UNIT_TOKENS = {"deg", "degree", "degrees"}
 # "temp" is left out because it often means temporary.
 _TEMPERATURE_TOKENS = {"temperature", "temperatures"}
 _TEMPERATURE_UNIT_TOKENS = {
@@ -127,8 +123,11 @@ def reason_column(
         tokens = set(subject)
         pairs = tuple(zip(words, words[1:], strict=False))
         power_factor_hint = ("power", "factor") in pairs
-        axis_words = words[:-1] if words and words[-1] in _COORDINATE_UNIT_TOKENS else words
-        coordinate_axis_hint = bool(axis_words) and axis_words[-1] in _COORDINATE_AXIS_TOKENS
+        coordinate_axis_hint = has_coordinate_position_name(name)
+        coordinate_semantic_type = semantic.semantic_type in {"latitude", "longitude"}
+        declared_coordinate = coordinate_semantic_type and any(
+            e.code == "semantic_type_declared" for e in semantic.semantic_type_evidence
+        )
         temperature_hint = _is_temperature_reading(words)
         source_additive = isinstance(declared_additivity, str) and declared_additivity == "additive"
         price_hint = "price" in tokens and not source_additive
@@ -140,7 +139,7 @@ def reason_column(
         if summary_guidance:
             additivity = "non_additive"
             recommendations.extend(summary_guidance)
-        elif (
+        elif not declared_coordinate and (
             power_factor_hint
             or price_hint
             or margin_hint
@@ -163,12 +162,15 @@ def reason_column(
                 )
             recommendations.append(Recommendation("SUM", "not_applicable", "Summing rates, ratios, prices, or pre-aggregated measures across observations generally does not produce a meaningful total.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", mean_rationale, evidence))
-        elif coordinate_axis_hint:
+        elif coordinate_axis_hint or coordinate_semantic_type:
             additivity = "non_additive"
-            evidence = (*semantic.evidence, Evidence("name_coordinate_hint", "The name refers to a geographic coordinate axis"))
+            evidence = (
+                (*semantic.evidence, Evidence("name_coordinate_hint", "The name refers to a geographic coordinate axis"))
+                if coordinate_axis_hint else (*semantic.evidence, *semantic.semantic_type_evidence)
+            )
             recommendations.append(Recommendation("SUM", "not_applicable", "Coordinate axes are positions rather than additive quantities, so a summed latitude or longitude has no spatial meaning.", evidence))
             recommendations.append(Recommendation("MEAN", "caution", "A component-wise mean is only a rough centroid for compact areas and is unreliable across the antimeridian; compute centroids with proper geospatial methods when one is needed.", evidence))
-        elif semantic.semantic_type in {"latitude", "longitude", "identifier", "summary_statistic"}:
+        elif semantic.semantic_type in {"identifier", "summary_statistic"}:
             additivity = "non_additive"
             evidence = (*semantic.evidence, *semantic.semantic_type_evidence)
             recommendations.append(Recommendation("SUM", "not_applicable", "The inferred numeric meaning does not support SUM.", evidence))
@@ -266,7 +268,7 @@ def reason_column(
                 "Describe the skew across the reported groups." if summary_guidance
                 else "Consider reporting the median alongside the mean.",
             ))
-        if stats.negative_count and not (coordinate_axis_hint or temperature_hint):
+        if stats.negative_count and not (coordinate_axis_hint or coordinate_semantic_type or temperature_hint):
             warnings.append(Warning("negative_measure_values", "low", f"Negative values in {name}", f"{stats.negative_count} negative values were observed in likely measure {name}.", (Evidence("negative_count", f"{stats.negative_count} values are below zero", {"negative_count": stats.negative_count}),), "Negative values may represent refunds, reversals, or data issues.", "Check domain meaning before filtering negative values."))
     elif semantic.role == "dimension" and not high_cardinality_text:
         recommendations.append(Recommendation(
