@@ -1,5 +1,7 @@
 """Observed per-value cardinality summaries."""
 
+from typing import cast
+
 import pandas as pd
 
 from ..models.evidence import CardinalityContext, Evidence
@@ -10,9 +12,22 @@ def _constancy_evidence(
 ) -> Evidence | None:
     if observed_count < 2 or dominant_count * 20 < observed_count * 19:
         return None
-    if observed.dtype == object and pd.api.types.infer_dtype(observed, skipna=False) in {"mixed", "mixed-integer"}:
-        # Object equality can group unlike values, such as True and 1.
-        return None
+    is_sparse_object = isinstance(observed.dtype, pd.SparseDtype) and pd.api.types.is_object_dtype(
+        observed.dtype.subtype
+    )
+    if observed.dtype == object or is_sparse_object:
+        if is_sparse_object:
+            sparse_array = cast(pd.arrays.SparseArray, observed.array)
+            values: object = (
+                [*sparse_array.sp_values, sparse_array.fill_value]
+                if sparse_array.npoints < len(observed)
+                else sparse_array.sp_values
+            )
+        else:
+            values = observed
+        if pd.api.types.infer_dtype(values, skipna=False) in {"mixed", "mixed-integer"}:
+            # Object equality can group unlike values, such as True and 1.
+            return None
     if dominant_count == observed_count:
         code = "constant_column"
         statement = f"Constant across {observed_count:,} non-missing rows"

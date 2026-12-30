@@ -43,6 +43,74 @@ def test_constancy_does_not_depend_on_sampled_values():
     assert column.cardinality.constancy.details["dominant_share"] == .95
 
 
+@pytest.mark.parametrize(
+    ("values", "fill_value", "expected"),
+    [
+        pytest.param([True, 1, True], None, None, id="mixed-bool-int"),
+        pytest.param([True, 1, True, None], None, None, id="mixed-bool-int-with-missing"),
+        pytest.param(["same"] * 19 + [1], "same", None, id="mixed-near-constant-implicit-fill"),
+        pytest.param(["same", "same", None], None, "constant_column", id="constant-strings"),
+        pytest.param(["same", "same", "same"], "same", "constant_column", id="constant-implicit-fill"),
+        pytest.param([1] * 19 + [2, None], None, "near_constant_column", id="near-constant-integers"),
+    ],
+)
+def test_sparse_object_constancy_matches_dense_for_mixed_and_homogeneous_values(
+    values, fill_value, expected,
+):
+    sparse_dtype = (
+        pd.SparseDtype(object) if fill_value is None else pd.SparseDtype(object, fill_value=fill_value)
+    )
+    sparse = pd.Series(pd.arrays.SparseArray(values, dtype=sparse_dtype), name="value")
+    dense = pd.Series(values, dtype=object, name="value")
+    frame = sparse.to_frame()
+
+    sparse_ctx = inspect(frame)
+    dense_ctx = inspect(dense.to_frame())
+    sparse_column = sparse_ctx.get_column("value")
+    dense_column = dense_ctx.get_column("value")
+
+    assert sparse_column.dtype == str(sparse.dtype)
+    assert sparse_column.cardinality == dense_column.cardinality
+    if expected is None:
+        assert sparse_column.cardinality.constancy is None
+        assert sparse_ctx.to_dict()["columns"][0]["cardinality"]["constancy"] is None
+    else:
+        assert sparse_column.cardinality.constancy is not None
+        assert sparse_column.cardinality.constancy.code == expected
+    pd.testing.assert_frame_equal(frame, sparse.to_frame())
+
+
+def test_sparse_numeric_constancy_remains_supported():
+    sparse = pd.Series(pd.arrays.SparseArray([1, 1, 1]), name="value")
+    column = inspect(sparse.to_frame()).get_column("value")
+    assert column.dtype == str(sparse.dtype)
+    assert column.cardinality.constancy is not None
+    assert column.cardinality.constancy.code == "constant_column"
+
+
+def test_sparse_object_constancy_avoids_to_dense(monkeypatch):
+    from oribi.profiling.cardinality import _constancy_evidence
+
+    def fail_to_dense(self):
+        raise AssertionError("to_dense() should not be called for constancy inference")
+
+    monkeypatch.setattr(pd.arrays.SparseArray, "to_dense", fail_to_dense)
+
+    constant = pd.Series(
+        pd.arrays.SparseArray(["same"] * 100, dtype=pd.SparseDtype(object, fill_value="same")),
+        name="value",
+    )
+    constant_evidence = _constancy_evidence(constant, len(constant), len(constant), 0)
+    assert constant_evidence is not None
+    assert constant_evidence.code == "constant_column"
+
+    mixed = pd.Series(
+        pd.arrays.SparseArray(["same"] * 99 + [1], dtype=pd.SparseDtype(object, fill_value="same")),
+        name="value",
+    )
+    assert _constancy_evidence(mixed, len(mixed), 99, 0) is None
+
+
 def test_sparse_duplicates_match_dense_without_mutating_the_input():
     values = pd.Series(pd.arrays.SparseArray([0.0, 0.0, None, None, 1.0]), name="amount")
     frame = values.to_frame()
