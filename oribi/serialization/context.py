@@ -75,8 +75,12 @@ def _render_with_evidence(sections: Sequence[Sequence[_ContextLine]], max_chars:
 
 
 def _compact_column_label(name: Any) -> str:
-    """Render a column label on one line for compact context only."""
-    return " ".join(str(name).split())
+    """Render a column label on one line for compact context only.
+
+    Empty or whitespace-only column names render as ``(empty)`` so they stay
+    visible in compact text without altering the underlying column name.
+    """
+    return " ".join(str(name).split()) or "(empty)"
 
 
 def _format_aggregations(operations: Any) -> str:
@@ -389,20 +393,29 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         )
 
     grain_lines = ["GRAIN"]
-    if context.grain and context.grain.status == "estimated":
-        grain_columns = " + ".join(_compact_column_label(part) for part in context.grain.columns) or context.grain.label or "Unknown"
-        if len(context.grain.columns) > 1:
+    grain = context.grain
+    if grain and grain.status == "estimated":
+        columns = grain.columns
+        if len(columns) == 1 and not columns[0].strip() and grain.label:
+            grain_columns = _compact_column_label(grain.label)
+        elif columns:
+            grain_columns = " + ".join(_compact_column_label(part) for part in columns)
+        elif grain.label is not None:
+            grain_columns = _compact_column_label(grain.label)
+        else:
+            grain_columns = "Unknown"
+        if len(columns) > 1:
             description = "candidate composite observation grain"
-        elif any(column.name in context.grain.columns and column.logical_type == "temporal" for column in context.columns):
+        elif any(column.name in columns and column.logical_type == "temporal" for column in context.columns):
             description = "candidate temporal observation grain"
         else:
             description = "candidate observation grain"
-        grain_lines.append(f"{grain_columns} \u00b7 {description} \u00b7 {context.grain.confidence:.0%} confidence")
+        grain_lines.append(f"{grain_columns} \u00b7 {description} \u00b7 {grain.confidence:.0%} confidence")
     else:
         grain_lines.append("Unknown \u00b7 insufficient evidence")
-    if context.grain:
+    if grain:
         unverified_keys = [
-            evidence.statement for evidence in context.grain.evidence
+            evidence.statement for evidence in grain.evidence
             if evidence.code == "unverified_named_key"
         ]
         grain_lines.extend(unverified_keys[:3])
