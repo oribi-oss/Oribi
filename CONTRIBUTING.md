@@ -85,6 +85,36 @@ python -X utf8 -m examples.quickstart
 
 The command completes with the full summary and compact report, and it leaves the system-wide Windows encoding unchanged.
 
+## Comparing profiling performance
+
+Run the optional benchmark from the checkout root after installing the development dependencies.
+Start with the same interpreter, packages, row counts and machine on both revisions.
+
+```bash
+python -m scripts.benchmark_profile
+python -m scripts.benchmark_profile --case temporal --case orders --rows 100000 --rows 100001
+python -m scripts.benchmark_profile --case sparse --case text --stage inspect --stage json --memory
+python -m scripts.benchmark_profile --case wide --rows 1000 --repeat 3 --json
+```
+
+The default measures five inspections of a 10,000-row order-line frame. The second command
+crosses the default exact-row limit. Use `--max-exact-rows` to study that boundary on a
+smaller frame. Compare runs with the same limit and check the reported over-limit flag.
+A change in the work skipped can otherwise look like a speedup.
+
+The cases exercise repeated identifiers and missing measures (`orders`), timezone-aware
+readings with gaps (`temporal`), implicit fills (`sparse`), top-k ties (`text`) and
+relationship scans across 48 categorical columns (`wide`). Frames are deterministic and
+created outside the timer. The `json`, `markdown` and `context` stages reuse a single
+inspection result with default export options.
+
+The table reports the median elapsed time after a warm-up. Use `--json` for individual
+measurements, versions, profiling options and result counts. Record the commit separately
+with `git rev-parse HEAD`. The optional memory column measures peak allocations visible to
+Python's `tracemalloc` during a separate call. It excludes setup and may miss native memory.
+These measurements have no pass/fail thresholds. Check the harness itself with
+`python -m pytest scripts/test_benchmark_profile.py`.
+
 ## Releasing
 
 Set the next PEP 440 version in `project.version` in `pyproject.toml` and `oribi.__version__` in `oribi/__init__.py`. Add a matching `CHANGELOG.md` entry in the same commit. Merge that change, then create a GitHub Release with an annotated tag exactly matching `v<version>`. The release workflow checks the tag against the package metadata, reruns the full test matrix, builds and validates the wheel and source distribution, and publishes those exact artifacts to PyPI only when all prerequisites pass. A version already present on PyPI is immutable. PyPI rejects duplicate uploads and the publish job fails.
