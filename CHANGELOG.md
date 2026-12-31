@@ -2,6 +2,18 @@
 
 All notable changes to Oribi are recorded here.
 
+## 0.5.1 — 2026-12-31
+
+### Fixed
+
+- Correct measure and additivity inference, including declared coordinates, pooled-mean weights, and SQL aggregation and identifier handling. ([#339](https://github.com/oribi-oss/Oribi/pull/339), [#353](https://github.com/oribi-oss/Oribi/pull/353), [#354](https://github.com/oribi-oss/Oribi/pull/354))
+- Preserve numeric and temporal precision in profiles and exports, and require exact distinct counts for single-column partition keys. ([#340](https://github.com/oribi-oss/Oribi/pull/340), [#345](https://github.com/oribi-oss/Oribi/pull/345), [#351](https://github.com/oribi-oss/Oribi/pull/351))
+- Keep nested text and small samples out of default evidence exports, and detach mutable samples from the source data. ([#343](https://github.com/oribi-oss/Oribi/pull/343), [#355](https://github.com/oribi-oss/Oribi/pull/355), [#357](https://github.com/oribi-oss/Oribi/pull/357), [#359](https://github.com/oribi-oss/Oribi/pull/359))
+- Preserve literal report labels and character references, and keep multiline labels and sample values on one line. ([#341](https://github.com/oribi-oss/Oribi/pull/341), [#342](https://github.com/oribi-oss/Oribi/pull/342))
+- Handle array-valued index labels, sparse object columns, empty grain names, and dataclass types consistently. ([#348](https://github.com/oribi-oss/Oribi/pull/348), [#350](https://github.com/oribi-oss/Oribi/pull/350), [#352](https://github.com/oribi-oss/Oribi/pull/352))
+
+Thanks to Dillon Rodriguez, Akshat Mishra, Kesh., Tira, Fkalsasx, Ayush Yadav, and Mert Buğra Filinta for their contributions.
+
 ## 0.5.0 — 2026-12-07
 
 ### New features
